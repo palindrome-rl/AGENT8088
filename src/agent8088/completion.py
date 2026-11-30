@@ -267,6 +267,39 @@ NOT_STARTED_ASK = ("No tool has been called yet, so none of the task is done. St
                    "first step. A reply that only says what you will do does not do it.")
 
 
+# --- 1a. Code written in the reply instead of saved with a tool --------------------
+
+# Small models in our tests often wrote a whole file, or a shell heredoc that would create it, as a fenced block in
+# the reply, sometimes with a tool call written inside the fence. Nothing in a reply runs, so no file was saved, and
+# the model went on to "check" a file that did not exist. The generic "continue" nudge never said why.
+_FENCED_BLOCK = re.compile(r"```[^\n`]*\n(.*?)```", re.DOTALL)
+_HEREDOC_WRITE = re.compile(r"(?:\bcat|\btee)\b[^\n]*(?:>|\btee\b)[^\n]*<<-?\s*['\"]?\w+", re.IGNORECASE)
+_CALL_IN_FENCE = re.compile(r"✿FUNCTION✿|<tool_call>|\"(?:name|tool)\"\s*:\s*\"(?:write_file|edit_file|execute_shell)\"")
+UNSAVED_CODE_MIN_LINES = 8
+
+
+def unsaved_code_blocks(reply: str) -> list[str]:
+    """Fenced blocks in a reply that look like a file or a command meant to run: a block of at least
+    UNSAVED_CODE_MIN_LINES non-empty lines, a heredoc that writes a file, or a tool call written inside a fence."""
+    blocks = []
+    for body in _FENCED_BLOCK.findall(reply or ""):
+        lines = [line for line in body.splitlines() if line.strip()]
+        if (len(lines) >= UNSAVED_CODE_MIN_LINES or _HEREDOC_WRITE.search(body)
+                or _CALL_IN_FENCE.search(body)):
+            blocks.append(body)
+    return blocks
+
+
+UNSAVED_CODE_ASK = (
+    "Your reply contained code but no tool call ran, so nothing was saved or run. A tool call written inside a code "
+    "block does not run either. Continue: call write_file with the file name and the full content, or execute_shell "
+    "for a command, then check the result.")
+
+
+def unsaved_code_nudge() -> "Nudge":
+    return Nudge("unsaved_code", UNSAVED_CODE_ASK, unmet="code was written in the reply but never saved to a file")
+
+
 # --- 1b. A reply that hands the work back to the user --------------------------------
 
 # These phrases ask the user to do, personally, a step the agent's own tools

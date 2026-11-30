@@ -20909,6 +20909,11 @@ def _exec_screenshot(name: str, ref: str, args: dict) -> str:
     if suffix in render_check.XML_SUFFIXES:
         lines.append("Well formed: yes")
     lines.append(f"Page errors: {listed(render.page_errors)}")
+    if render.page_errors:
+        located = _page_script_locations(target)
+        if located:
+            lines.append(f"Where the scripts fail to parse: {located}. Fix that line with edit_file; do not rewrite "
+                         "the whole file.")
     lines.append(f"Console errors: {listed(render.console_errors)}")
     if render.blocked:
         lines.append(f"Requests to other hosts were blocked: {listed(render.blocked)}")
@@ -22621,6 +22626,39 @@ def _secrets_step(trajectory, written: list):
         unmet="" if weak_only else "a credential is written in clear text in: " + ", ".join(names[:6]))
 
 
+MAX_UNSAVED_CODE_ASKS = 2
+
+
+def _reply_has_unsaved_code(trajectory, reply: str, request: str, written: list) -> bool:
+    """A text reply to a request for work carries a file's worth of code, or a command that would write one, that no
+    file this run wrote contains. The model believes it saved something it only showed. Asked at most
+    MAX_UNSAVED_CODE_ASKS times a request, and never when the code is already in a written file (a reply that
+    quotes what it saved)."""
+    if int(trajectory.data.get("unsaved_code_asks") or 0) >= MAX_UNSAVED_CODE_ASKS:
+        return False
+    if not completion_checks.asks_for_work(request):
+        return False
+    blocks = completion_checks.unsaved_code_blocks(reply)
+    if not blocks:
+        return False
+    saved = []
+    for path in written[-20:]:
+        try:
+            target = Path(path)
+            if target.is_file() and target.stat().st_size <= 2_000_000:
+                saved.append(target.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+    for block in blocks:
+        # The longest line is distinctive enough to say whether this block is in a file the run wrote.
+        probe = max((line.strip() for line in block.splitlines()), key=len, default="")
+        if len(probe) >= 12 and any(probe in text for text in saved):
+            continue
+        trajectory.data["unsaved_code_asks"] = int(trajectory.data.get("unsaved_code_asks") or 0) + 1
+        return True
+    return False
+
+
 def _reply_admits_unfinished(trajectory, reply: str, request: str) -> bool:
     """The reply says the work is unfinished AND the run shows it (or promised work, or no app yet)."""
     if not completion_checks.admits_unfinished_work(reply):
@@ -22759,6 +22797,32 @@ def _write_check_node() -> str | None:
     return _which_executable("node")
 
 
+def _page_script_locations(page: Path) -> str:
+    """For a page that raised errors: where its own scripts fail to parse (inline ones, then local .js files it loads),
+    as `file: line L, column C: ...`, or "". A browser's page error names the problem but often not the place."""
+    if page.suffix.lower() not in (".html", ".htm"):
+        return ""
+    node = _write_check_node()
+    if not node:
+        return ""
+    found = []
+    try:
+        text = page.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return ""
+    inline = write_checks._inline_script_problem(page, text, node)
+    if inline:
+        found.append(f"{page.name}: {inline}")
+    for ref in re.findall(r"""<script\b[^>]*\bsrc\s*=\s*["']([^"'#?]+)""", text, re.IGNORECASE):
+        script = page.parent / ref
+        if (len(found) < 3 and not re.match(r"^(?:[a-z][a-z0-9+.-]*:|//)", ref, re.IGNORECASE)
+                and script.suffix.lower() in (".js", ".mjs", ".cjs") and script.is_file()):
+            problem = write_checks.check_file(script, node)
+            if problem:
+                found.append(f"{script.name}: {problem}")
+    return "; ".join(found)
+
+
 def _write_check_note(name: str, args: dict, mutated: bool, trajectory) -> str:
     """After a write landed: a parse of the file that runs nothing, kept in the ledger, and one line for the result.
 
@@ -22880,7 +22944,9 @@ def _next_completion_nudge(budget, trajectory, *, reply: str, request: str, dept
     budget.observe(mark)
     written = trajectory.landed_paths()
     nudge = None
-    if depth == 0 and _reply_admits_unfinished(trajectory, reply, request):
+    if depth == 0 and _reply_has_unsaved_code(trajectory, reply, request, written):
+        nudge = completion_checks.unsaved_code_nudge()
+    if nudge is None and depth == 0 and _reply_admits_unfinished(trajectory, reply, request):
         nudge = completion_checks.Nudge(
             "unfinished",
             completion_checks.continue_text(
