@@ -22841,6 +22841,22 @@ def _auto_qa_step(trajectory):
         unmet="the project's tests failed after the last change")
 
 
+def _completion_nudge_text(trajectory, nudge) -> tuple[str, bool]:
+    """The text to send for a completion check, and whether it repeats the last one.
+
+    The same check firing twice with no tool run in between means the generic wording did not work; the repeat
+    names the open item and the tool instead. Only the wording changes: the budget and the order are the same."""
+    if trajectory is None:
+        return nudge.text, False
+    ops = len(trajectory.data.get("operations") or [])
+    last = trajectory.data.get("last_completion_nudge") or {}
+    goal = str(trajectory.data.get("goal") or "")[:200]
+    trajectory.data["last_completion_nudge"] = {"kind": nudge.kind, "ops": ops, "goal": goal}
+    if last.get("kind") == nudge.kind and last.get("ops") == ops and last.get("goal") == goal:
+        return completion_checks.escalated_text(nudge), True
+    return nudge.text, False
+
+
 def _next_completion_nudge(budget, trajectory, *, reply: str, request: str, depth: int,
                            deliverables_due: bool = False, can_search: bool = False):
     """The first completion check a text reply fails, or None to accept it.
@@ -24437,7 +24453,10 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                         on_trajectory_state()
                     if nudge.kind == "deliverables":
                         deliverables_checked = True
-                    messages.append(_harness_turn(nudge.text))
+                    nudge_text, repeated = _completion_nudge_text(trajectory, nudge)
+                    messages.append(_harness_turn(nudge_text))
+                    if repeated and trace is not None:
+                        trace.append({"turn": turn, "type": "completion_check_repeated", "kind": nudge.kind})
                     if trace is not None:
                         trace.append({"turn": turn, "type": "completion_check",
                                       "kind": nudge.kind,
