@@ -1605,6 +1605,17 @@ def outputs_nudge(missing: list[str]) -> Nudge:
         unmet=f"missing or empty files: {listed}")
 
 
+def write_problems_nudge(problems: dict) -> Nudge:
+    """Files this run wrote that the write check found broken, by name."""
+    from pathlib import PurePath
+    listed = "; ".join(f"{PurePath(str(p).replace(chr(92), '/')).name} ({msg})" for p, msg in list(problems.items())[:4])
+    return Nudge("write_problem", continue_text(
+        f"Files you wrote are still broken: {listed}.",
+        "Continue: fix each one (write the missing file, or fix the line named with edit_file), then check the "
+        "result again. If one cannot be fixed, say so plainly."),
+        unmet=f"written files still broken: {listed}")
+
+
 def partial_files_nudge(paths: list[str]) -> Nudge:
     listed = ", ".join(paths[:4])
     return Nudge("partial_file", continue_text(
