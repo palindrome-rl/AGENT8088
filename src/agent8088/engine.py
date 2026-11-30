@@ -20905,6 +20905,11 @@ def _exec_screenshot(name: str, ref: str, args: dict) -> str:
     if suffix in render_check.XML_SUFFIXES:
         lines.append("Well formed: yes")
     lines.append(f"Page errors: {listed(render.page_errors)}")
+    if render.page_errors:
+        located = _page_script_locations(target)
+        if located:
+            lines.append(f"Where the scripts fail to parse: {located}. Fix that line with edit_file; do not rewrite "
+                         "the whole file.")
     lines.append(f"Console errors: {listed(render.console_errors)}")
     if render.blocked:
         lines.append(f"Requests to other hosts were blocked: {listed(render.blocked)}")
@@ -22786,6 +22791,32 @@ def _write_check_node() -> str | None:
         if node:
             return node
     return _which_executable("node")
+
+
+def _page_script_locations(page: Path) -> str:
+    """For a page that raised errors: where its own scripts fail to parse (inline ones, then local .js files it loads),
+    as `file: line L, column C: ...`, or "". A browser's page error names the problem but often not the place."""
+    if page.suffix.lower() not in (".html", ".htm"):
+        return ""
+    node = _write_check_node()
+    if not node:
+        return ""
+    found = []
+    try:
+        text = page.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return ""
+    inline = write_checks._inline_script_problem(page, text, node)
+    if inline:
+        found.append(f"{page.name}: {inline}")
+    for ref in re.findall(r"""<script\b[^>]*\bsrc\s*=\s*["']([^"'#?]+)""", text, re.IGNORECASE):
+        script = page.parent / ref
+        if (len(found) < 3 and not re.match(r"^(?:[a-z][a-z0-9+.-]*:|//)", ref, re.IGNORECASE)
+                and script.suffix.lower() in (".js", ".mjs", ".cjs") and script.is_file()):
+            problem = write_checks.check_file(script, node)
+            if problem:
+                found.append(f"{script.name}: {problem}")
+    return "; ".join(found)
 
 
 def _write_check_note(name: str, args: dict, mutated: bool, trajectory) -> str:
