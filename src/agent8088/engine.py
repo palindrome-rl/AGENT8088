@@ -735,6 +735,10 @@ COMPLETION_SMOKE_TIMEOUT = max(5, _config_int("completion_smoke_timeout_seconds"
 # When a run built a page or image and the request is about how it looks, one nudge (per state of the work, at most twice a request)
 # to render it and look before the final answer, if nothing in the run has. It never blocks: the answer is accepted either way.
 COMPLETION_VISUAL_LOOK = str(APP_CONFIG.get("completion_visual_look", "1")).strip().lower() in ("1", "true", "yes", "on")
+# A file this run wrote that the write check found broken (a page pointing at a local file that is not there, a
+# script that does not parse) sends the final reply back once per set of problems. 0 turns it off.
+COMPLETION_WRITE_PROBLEMS = str(APP_CONFIG.get("completion_write_problems", "1")).strip().lower() in (
+    "1", "true", "yes", "on")
 # Eval mode: a run judged on what it leaves on disk (a measured experiment, a comparison) gets none of the steps that
 # cannot change that: the last-stretch ask to stop and write the answer, the optional look at a page, a screenshot no
 # test asked for. Every check whose result can lead to a fix stays. `full` (the default) changes nothing.
@@ -20905,6 +20909,11 @@ def _exec_screenshot(name: str, ref: str, args: dict) -> str:
     if suffix in render_check.XML_SUFFIXES:
         lines.append("Well formed: yes")
     lines.append(f"Page errors: {listed(render.page_errors)}")
+    if render.page_errors:
+        located = _page_script_locations(target)
+        if located:
+            lines.append(f"Where the scripts fail to parse: {located}. Fix that line with edit_file; do not rewrite "
+                         "the whole file.")
     lines.append(f"Console errors: {listed(render.console_errors)}")
     if render.blocked:
         lines.append(f"Requests to other hosts were blocked: {listed(render.blocked)}")
@@ -22617,6 +22626,39 @@ def _secrets_step(trajectory, written: list):
         unmet="" if weak_only else "a credential is written in clear text in: " + ", ".join(names[:6]))
 
 
+MAX_UNSAVED_CODE_ASKS = 2
+
+
+def _reply_has_unsaved_code(trajectory, reply: str, request: str, written: list) -> bool:
+    """A text reply to a request for work carries a file's worth of code, or a command that would write one, that no
+    file this run wrote contains. The model believes it saved something it only showed. Asked at most
+    MAX_UNSAVED_CODE_ASKS times a request, and never when the code is already in a written file (a reply that
+    quotes what it saved)."""
+    if int(trajectory.data.get("unsaved_code_asks") or 0) >= MAX_UNSAVED_CODE_ASKS:
+        return False
+    if not completion_checks.asks_for_work(request):
+        return False
+    blocks = completion_checks.unsaved_code_blocks(reply)
+    if not blocks:
+        return False
+    saved = []
+    for path in written[-20:]:
+        try:
+            target = Path(path)
+            if target.is_file() and target.stat().st_size <= 2_000_000:
+                saved.append(target.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+    for block in blocks:
+        # The longest line is distinctive enough to say whether this block is in a file the run wrote.
+        probe = max((line.strip() for line in block.splitlines()), key=len, default="")
+        if len(probe) >= 12 and any(probe in text for text in saved):
+            continue
+        trajectory.data["unsaved_code_asks"] = int(trajectory.data.get("unsaved_code_asks") or 0) + 1
+        return True
+    return False
+
+
 def _reply_admits_unfinished(trajectory, reply: str, request: str) -> bool:
     """The reply says the work is unfinished AND the run shows it (or promised work, or no app yet)."""
     if not completion_checks.admits_unfinished_work(reply):
@@ -22755,6 +22797,32 @@ def _write_check_node() -> str | None:
     return _which_executable("node")
 
 
+def _page_script_locations(page: Path) -> str:
+    """For a page that raised errors: where its own scripts fail to parse (inline ones, then local .js files it loads),
+    as `file: line L, column C: ...`, or "". A browser's page error names the problem but often not the place."""
+    if page.suffix.lower() not in (".html", ".htm"):
+        return ""
+    node = _write_check_node()
+    if not node:
+        return ""
+    found = []
+    try:
+        text = page.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return ""
+    inline = write_checks._inline_script_problem(page, text, node)
+    if inline:
+        found.append(f"{page.name}: {inline}")
+    for ref in re.findall(r"""<script\b[^>]*\bsrc\s*=\s*["']([^"'#?]+)""", text, re.IGNORECASE):
+        script = page.parent / ref
+        if (len(found) < 3 and not re.match(r"^(?:[a-z][a-z0-9+.-]*:|//)", ref, re.IGNORECASE)
+                and script.suffix.lower() in (".js", ".mjs", ".cjs") and script.is_file()):
+            problem = write_checks.check_file(script, node)
+            if problem:
+                found.append(f"{script.name}: {problem}")
+    return "; ".join(found)
+
+
 def _write_check_note(name: str, args: dict, mutated: bool, trajectory) -> str:
     """After a write landed: a parse of the file that runs nothing, kept in the ledger, and one line for the result.
 
@@ -22841,6 +22909,42 @@ def _auto_qa_step(trajectory):
         unmet="the project's tests failed after the last change")
 
 
+def _completion_nudge_text(trajectory, nudge) -> tuple[str, bool]:
+    """The text to send for a completion check, and whether it repeats the last one.
+
+    The same check firing twice with no tool run in between means the generic wording did not work; the repeat
+    names the open item and the tool instead. Only the wording changes: the budget and the order are the same."""
+    if trajectory is None:
+        return nudge.text, False
+    ops = len(trajectory.data.get("operations") or [])
+    last = trajectory.data.get("last_completion_nudge") or {}
+    goal = str(trajectory.data.get("goal") or "")[:200]
+    trajectory.data["last_completion_nudge"] = {"kind": nudge.kind, "ops": ops, "goal": goal}
+    if last.get("kind") == nudge.kind and last.get("ops") == ops and last.get("goal") == goal:
+        return completion_checks.escalated_text(nudge), True
+    return nudge.text, False
+
+
+def _write_problems_step(trajectory):
+    """Send the final reply back once when a file this run wrote is still broken by the write check's own measure.
+
+    Small models in our tests ended runs with a page whose script was never written, or with a script that did not
+    parse, and the run ended normally with only a lower verdict. The write check is certain about these (a missing
+    local file, a parse failure), so they are worth one more turn. Asked once per set of problems; when the same
+    problems remain, the verdict says so as before."""
+    if not COMPLETION_WRITE_PROBLEMS or trajectory is None:
+        return None
+    _recheck_write_problems(trajectory)
+    problems = trajectory.write_problems()
+    if not problems:
+        return None
+    key = sorted(problems.items())
+    if trajectory.data.get("write_problems_asked") == [list(item) for item in key]:
+        return None
+    trajectory.data["write_problems_asked"] = [list(item) for item in key]
+    return completion_checks.write_problems_nudge(problems)
+
+
 def _next_completion_nudge(budget, trajectory, *, reply: str, request: str, depth: int,
                            deliverables_due: bool = False, can_search: bool = False):
     """The first completion check a text reply fails, or None to accept it.
@@ -22856,7 +22960,9 @@ def _next_completion_nudge(budget, trajectory, *, reply: str, request: str, dept
     budget.observe(mark)
     written = trajectory.landed_paths()
     nudge = None
-    if depth == 0 and _reply_admits_unfinished(trajectory, reply, request):
+    if depth == 0 and _reply_has_unsaved_code(trajectory, reply, request, written):
+        nudge = completion_checks.unsaved_code_nudge()
+    if nudge is None and depth == 0 and _reply_admits_unfinished(trajectory, reply, request):
         nudge = completion_checks.Nudge(
             "unfinished",
             completion_checks.continue_text(
@@ -22879,6 +22985,8 @@ def _next_completion_nudge(budget, trajectory, *, reply: str, request: str, dept
         nudge = _smoke_test_step(trajectory, written)
     if nudge is None and depth == 0:
         nudge = _secrets_step(trajectory, written)
+    if nudge is None and depth == 0:
+        nudge = _write_problems_step(trajectory)
     if nudge is None and deliverables_due:
         nudge = completion_checks.Nudge("deliverables", DELIVERABLES_CHECK_NUDGE,
                                         unmet="the deliverables re-check was not completed")
@@ -22935,6 +23043,40 @@ def _next_completion_nudge(budget, trajectory, *, reply: str, request: str, dept
         return nudge
     trajectory.note_unmet(budget.unmet)
     return None
+
+
+# A whole-file rewrite that leaves less than this share of an existing file's size gets a warning in its result.
+SHRINK_WARN_SHARE = 0.5
+SHRINK_WARN_MIN_BYTES = 2000
+
+
+def _rewrite_size_before(name: str, args: dict) -> int:
+    """The size of the file a whole-file write_file is about to replace, or 0 (an append, an edit, a new file)."""
+    if name != "write_file" or str(args.get("mode") or "").lower() == "append":
+        return 0
+    try:
+        return resolve_write_path(str(args.get("filename") or "")).stat().st_size
+    except (ValueError, OSError):
+        return 0
+
+
+def _shrink_note(name: str, args: dict, mutated: bool, size_before: int) -> str:
+    """A warning when a whole-file rewrite made an existing file much smaller. The write is never blocked.
+
+    Small models in our tests reached a working file, then replaced it with a string of 1-3 KB fragments, each a full
+    rewrite, and ended with a stub. Saying so in the result lets the model notice before the next rewrite."""
+    if not mutated or size_before < SHRINK_WARN_MIN_BYTES:
+        return ""
+    try:
+        target = resolve_write_path(str(args.get("filename") or ""))
+        size_after = target.stat().st_size
+    except (ValueError, OSError):
+        return ""
+    if size_after >= size_before * SHRINK_WARN_SHARE:
+        return ""
+    return (f"\n[warning: this rewrite replaced the whole of {target.name}, which went from {size_before:,} to "
+            f"{size_after:,} bytes. If you meant to change only part of it, the rest is gone: write the full file "
+            "again, or use edit_file for a part. If the smaller file is intended, carry on.]")
 
 
 def _write_target_existed(name: str, args: dict) -> bool:
@@ -24437,7 +24579,10 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                         on_trajectory_state()
                     if nudge.kind == "deliverables":
                         deliverables_checked = True
-                    messages.append(_harness_turn(nudge.text))
+                    nudge_text, repeated = _completion_nudge_text(trajectory, nudge)
+                    messages.append(_harness_turn(nudge_text))
+                    if repeated and trace is not None:
+                        trace.append({"turn": turn, "type": "completion_check_repeated", "kind": nudge.kind})
                     if trace is not None:
                         trace.append({"turn": turn, "type": "completion_check",
                                       "kind": nudge.kind,
@@ -24692,6 +24837,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                 on_tool(name)
             operation = None
             existed_before = _write_target_existed(name, args)
+            size_before = _rewrite_size_before(name, args) if existed_before else 0
             if trajectory is not None:
                 _snapshot_given_tests(trajectory, _shell_workspace_root or PROJECT_ROOT)
             if existed_before and trajectory is not None:
@@ -24771,6 +24917,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                     trajectory.settle_check_app(result, path=check_app_path)
                 if isinstance(result, str) and not result.startswith(_IMAGE_MARKER_PREFIX):
                     result += _write_check_note(name, args, mutated, trajectory)
+                    result += _shrink_note(name, args, mutated, size_before)
                     result += _repeat_failure_note(trajectory)
                 if on_trajectory_state:
                     on_trajectory_state()

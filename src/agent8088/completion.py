@@ -267,6 +267,39 @@ NOT_STARTED_ASK = ("No tool has been called yet, so none of the task is done. St
                    "first step. A reply that only says what you will do does not do it.")
 
 
+# --- 1a. Code written in the reply instead of saved with a tool --------------------
+
+# Small models in our tests often wrote a whole file, or a shell heredoc that would create it, as a fenced block in
+# the reply, sometimes with a tool call written inside the fence. Nothing in a reply runs, so no file was saved, and
+# the model went on to "check" a file that did not exist. The generic "continue" nudge never said why.
+_FENCED_BLOCK = re.compile(r"```[^\n`]*\n(.*?)```", re.DOTALL)
+_HEREDOC_WRITE = re.compile(r"(?:\bcat|\btee)\b[^\n]*(?:>|\btee\b)[^\n]*<<-?\s*['\"]?\w+", re.IGNORECASE)
+_CALL_IN_FENCE = re.compile(r"✿FUNCTION✿|<tool_call>|\"(?:name|tool)\"\s*:\s*\"(?:write_file|edit_file|execute_shell)\"")
+UNSAVED_CODE_MIN_LINES = 8
+
+
+def unsaved_code_blocks(reply: str) -> list[str]:
+    """Fenced blocks in a reply that look like a file or a command meant to run: a block of at least
+    UNSAVED_CODE_MIN_LINES non-empty lines, a heredoc that writes a file, or a tool call written inside a fence."""
+    blocks = []
+    for body in _FENCED_BLOCK.findall(reply or ""):
+        lines = [line for line in body.splitlines() if line.strip()]
+        if (len(lines) >= UNSAVED_CODE_MIN_LINES or _HEREDOC_WRITE.search(body)
+                or _CALL_IN_FENCE.search(body)):
+            blocks.append(body)
+    return blocks
+
+
+UNSAVED_CODE_ASK = (
+    "Your reply contained code but no tool call ran, so nothing was saved or run. A tool call written inside a code "
+    "block does not run either. Continue: call write_file with the file name and the full content, or execute_shell "
+    "for a command, then check the result.")
+
+
+def unsaved_code_nudge() -> "Nudge":
+    return Nudge("unsaved_code", UNSAVED_CODE_ASK, unmet="code was written in the reply but never saved to a file")
+
+
 # --- 1b. A reply that hands the work back to the user --------------------------------
 
 # These phrases ask the user to do, personally, a step the agent's own tools
@@ -1444,6 +1477,27 @@ VISUAL_LOOK_ASK = (
     "one line, then give your final answer.")
 
 
+# The tool that usually settles each kind of completion check. Used when the same check has to be repeated.
+_NEXT_TOOL = {
+    "outputs": "write_file", "partial_file": "write_file", "unsaved_code": "write_file",
+    "verify": "execute_shell", "tests": "execute_shell", "smoke": "execute_shell", "auto_qa": "edit_file",
+    "look": "screenshot_page", "subgoals": "write_file or edit_file", "unfinished": "write_file or edit_file",
+    "failing_check": "edit_file", "hands_back": "execute_shell", "grounding": "web_search",
+    "write_problem": "write_file or edit_file",
+}
+
+
+def escalated_text(nudge: "Nudge") -> str:
+    """A repeated completion check, said specifically.
+
+    Small models in our tests answered the same generic reminder five times in a row with a short promise and no
+    tool call. The second time a check fires with no tool run in between, it names the open item and the tool."""
+    item = (nudge.unmet or "").strip() or "the item in the previous reminder"
+    tool = _NEXT_TOOL.get(nudge.kind, "the tool for the next step")
+    return (f"This is the same reminder as before, and your last reply called no tool, so nothing changed. "
+            f"Still open: {item}. Call {tool} now. A reply that only says what you will do does not do it.")
+
+
 def continue_text(problem: str, ask: str) -> str:
     """Every completion nudge reads as an instruction to carry on, never to stop."""
     return f"{problem} {ask}".strip()
@@ -1603,6 +1657,17 @@ def outputs_nudge(missing: list[str]) -> Nudge:
         f"These files were required but are missing or empty: {listed}.",
         "Continue: create them now, or say plainly why they cannot be created."),
         unmet=f"missing or empty files: {listed}")
+
+
+def write_problems_nudge(problems: dict) -> Nudge:
+    """Files this run wrote that the write check found broken, by name."""
+    from pathlib import PurePath
+    listed = "; ".join(f"{PurePath(str(p).replace(chr(92), '/')).name} ({msg})" for p, msg in list(problems.items())[:4])
+    return Nudge("write_problem", continue_text(
+        f"Files you wrote are still broken: {listed}.",
+        "Continue: fix each one (write the missing file, or fix the line named with edit_file), then check the "
+        "result again. If one cannot be fixed, say so plainly."),
+        unmet=f"written files still broken: {listed}")
 
 
 def partial_files_nudge(paths: list[str]) -> Nudge:
