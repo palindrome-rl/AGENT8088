@@ -735,6 +735,10 @@ COMPLETION_SMOKE_TIMEOUT = max(5, _config_int("completion_smoke_timeout_seconds"
 # When a run built a page or image and the request is about how it looks, one nudge (per state of the work, at most twice a request)
 # to render it and look before the final answer, if nothing in the run has. It never blocks: the answer is accepted either way.
 COMPLETION_VISUAL_LOOK = str(APP_CONFIG.get("completion_visual_look", "1")).strip().lower() in ("1", "true", "yes", "on")
+# A file this run wrote that the write check found broken (a page pointing at a local file that is not there, a
+# script that does not parse) sends the final reply back once per set of problems. 0 turns it off.
+COMPLETION_WRITE_PROBLEMS = str(APP_CONFIG.get("completion_write_problems", "1")).strip().lower() in (
+    "1", "true", "yes", "on")
 # Eval mode: a run judged on what it leaves on disk (a measured experiment, a comparison) gets none of the steps that
 # cannot change that: the last-stretch ask to stop and write the answer, the optional look at a page, a screenshot no
 # test asked for. Every check whose result can lead to a fix stays. `full` (the default) changes nothing.
@@ -22921,6 +22925,26 @@ def _completion_nudge_text(trajectory, nudge) -> tuple[str, bool]:
     return nudge.text, False
 
 
+def _write_problems_step(trajectory):
+    """Send the final reply back once when a file this run wrote is still broken by the write check's own measure.
+
+    Small models in our tests ended runs with a page whose script was never written, or with a script that did not
+    parse, and the run ended normally with only a lower verdict. The write check is certain about these (a missing
+    local file, a parse failure), so they are worth one more turn. Asked once per set of problems; when the same
+    problems remain, the verdict says so as before."""
+    if not COMPLETION_WRITE_PROBLEMS or trajectory is None:
+        return None
+    _recheck_write_problems(trajectory)
+    problems = trajectory.write_problems()
+    if not problems:
+        return None
+    key = sorted(problems.items())
+    if trajectory.data.get("write_problems_asked") == [list(item) for item in key]:
+        return None
+    trajectory.data["write_problems_asked"] = [list(item) for item in key]
+    return completion_checks.write_problems_nudge(problems)
+
+
 def _next_completion_nudge(budget, trajectory, *, reply: str, request: str, depth: int,
                            deliverables_due: bool = False, can_search: bool = False):
     """The first completion check a text reply fails, or None to accept it.
@@ -22961,6 +22985,8 @@ def _next_completion_nudge(budget, trajectory, *, reply: str, request: str, dept
         nudge = _smoke_test_step(trajectory, written)
     if nudge is None and depth == 0:
         nudge = _secrets_step(trajectory, written)
+    if nudge is None and depth == 0:
+        nudge = _write_problems_step(trajectory)
     if nudge is None and deliverables_due:
         nudge = completion_checks.Nudge("deliverables", DELIVERABLES_CHECK_NUDGE,
                                         unmet="the deliverables re-check was not completed")
