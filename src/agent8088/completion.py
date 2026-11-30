@@ -1477,6 +1477,26 @@ VISUAL_LOOK_ASK = (
     "one line, then give your final answer.")
 
 
+# The tool that usually settles each kind of completion check. Used when the same check has to be repeated.
+_NEXT_TOOL = {
+    "outputs": "write_file", "partial_file": "write_file", "unsaved_code": "write_file",
+    "verify": "execute_shell", "tests": "execute_shell", "smoke": "execute_shell", "auto_qa": "edit_file",
+    "look": "screenshot_page", "subgoals": "write_file or edit_file", "unfinished": "write_file or edit_file",
+    "failing_check": "edit_file", "hands_back": "execute_shell", "grounding": "web_search",
+}
+
+
+def escalated_text(nudge: "Nudge") -> str:
+    """A repeated completion check, said specifically.
+
+    Small models in our tests answered the same generic reminder five times in a row with a short promise and no
+    tool call. The second time a check fires with no tool run in between, it names the open item and the tool."""
+    item = (nudge.unmet or "").strip() or "the item in the previous reminder"
+    tool = _NEXT_TOOL.get(nudge.kind, "the tool for the next step")
+    return (f"This is the same reminder as before, and your last reply called no tool, so nothing changed. "
+            f"Still open: {item}. Call {tool} now. A reply that only says what you will do does not do it.")
+
+
 def continue_text(problem: str, ask: str) -> str:
     """Every completion nudge reads as an instruction to carry on, never to stop."""
     return f"{problem} {ask}".strip()

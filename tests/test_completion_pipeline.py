@@ -110,7 +110,10 @@ def test_an_impossible_task_ends_after_the_budget_with_an_honest_note(eng, monke
         "Not finished yet, I still need to get this working.",
     ], tool=failing_then_ok(["Error: still broken"]))
     answer = run(eng, "fix the server", script)
-    assert len(script.nudges("not finished")) == eng.MAX_COMPLETION_CONTINUATIONS == 3
+    # The first reminder is the generic one; repeats with no tool run in between name the open item instead.
+    asks = script.nudges("not finished") + script.nudges("same reminder as before")
+    assert len(asks) == eng.MAX_COMPLETION_CONTINUATIONS == 3
+    assert len(script.nudges("not finished")) == 1
     assert "Not completed" in answer and "unfinished" in answer
 
 
