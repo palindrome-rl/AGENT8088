@@ -115,3 +115,51 @@ def test_a_clean_rewrite_clears_the_problem(engine, project):
     (project / "a.json").write_text("{}")
     assert engine._write_check_note("write_file", {"filename": str(project / "a.json")}, True, state) == ""
     assert not state.data["write_problems"]
+
+
+NODE = shutil.which("node")
+needs_node = pytest.mark.skipif(NODE is None, reason="node is not installed here")
+
+
+@needs_node
+def test_a_javascript_error_names_line_column_and_the_line_itself(tmp_path):
+    path = tmp_path / "game.js"
+    path.write_text("let a = 1;\nlet b = 2;\nlet c = ;\n")
+    problem = W.check_file(path, node=NODE)
+    assert problem.startswith("line 3, column 9:") and "the line reads: let c = ;" in problem
+
+
+@needs_node
+def test_a_broken_inline_script_is_found_at_the_page_line(tmp_path):
+    path = tmp_path / "index.html"
+    path.write_text("<html>\n<body>\n<canvas></canvas>\n<script>\nconst a = 1;\nif (a {\n</script>\n</body></html>\n")
+    problem = W.check_file(path, node=NODE)
+    assert problem.startswith("inline script, line 6") and "if (a {" in problem
+
+
+@needs_node
+def test_inline_data_scripts_and_valid_scripts_are_not_problems(tmp_path):
+    path = tmp_path / "index.html"
+    path.write_text('<script type="application/json">{not js</script>\n<script>const ok = [1, 2];</script>\n'
+                    '<script type="module">import x from "./x.js";</script>\n')
+    assert W.check_file(path, node=NODE) == ""
+
+
+@needs_node
+def test_a_missing_file_and_a_broken_inline_script_are_both_reported(tmp_path):
+    path = tmp_path / "index.html"
+    path.write_text('<script src="game.js"></script>\n<script>\nlet = ;\n</script>\n')
+    problem = W.check_file(path, node=NODE)
+    assert "game.js" in problem and "inline script, line 3" in problem
+
+
+@needs_node
+def test_a_screenshot_with_page_errors_names_where_scripts_fail(engine, tmp_path, monkeypatch):
+    monkeypatch.setattr(engine, "_write_check_node", lambda: NODE)
+    (tmp_path / "game.js").write_text("function f( {\n")
+    page = tmp_path / "index.html"
+    page.write_text('<script src="game.js"></script>\n')
+    assert engine._page_script_locations(page).startswith("game.js: line ")
+    clean = tmp_path / "ok.html"
+    clean.write_text("<p>hi</p>")
+    assert engine._page_script_locations(clean) == ""
