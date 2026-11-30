@@ -23045,6 +23045,40 @@ def _next_completion_nudge(budget, trajectory, *, reply: str, request: str, dept
     return None
 
 
+# A whole-file rewrite that leaves less than this share of an existing file's size gets a warning in its result.
+SHRINK_WARN_SHARE = 0.5
+SHRINK_WARN_MIN_BYTES = 2000
+
+
+def _rewrite_size_before(name: str, args: dict) -> int:
+    """The size of the file a whole-file write_file is about to replace, or 0 (an append, an edit, a new file)."""
+    if name != "write_file" or str(args.get("mode") or "").lower() == "append":
+        return 0
+    try:
+        return resolve_write_path(str(args.get("filename") or "")).stat().st_size
+    except (ValueError, OSError):
+        return 0
+
+
+def _shrink_note(name: str, args: dict, mutated: bool, size_before: int) -> str:
+    """A warning when a whole-file rewrite made an existing file much smaller. The write is never blocked.
+
+    Small models in our tests reached a working file, then replaced it with a string of 1-3 KB fragments, each a full
+    rewrite, and ended with a stub. Saying so in the result lets the model notice before the next rewrite."""
+    if not mutated or size_before < SHRINK_WARN_MIN_BYTES:
+        return ""
+    try:
+        target = resolve_write_path(str(args.get("filename") or ""))
+        size_after = target.stat().st_size
+    except (ValueError, OSError):
+        return ""
+    if size_after >= size_before * SHRINK_WARN_SHARE:
+        return ""
+    return (f"\n[warning: this rewrite replaced the whole of {target.name}, which went from {size_before:,} to "
+            f"{size_after:,} bytes. If you meant to change only part of it, the rest is gone: write the full file "
+            "again, or use edit_file for a part. If the smaller file is intended, carry on.]")
+
+
 def _write_target_existed(name: str, args: dict) -> bool:
     """Whether a file-writing call is about to change a file that already exists."""
     if name not in ("write_file", "edit_file") or not isinstance(args, dict):
@@ -24803,6 +24837,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                 on_tool(name)
             operation = None
             existed_before = _write_target_existed(name, args)
+            size_before = _rewrite_size_before(name, args) if existed_before else 0
             if trajectory is not None:
                 _snapshot_given_tests(trajectory, _shell_workspace_root or PROJECT_ROOT)
             if existed_before and trajectory is not None:
@@ -24882,6 +24917,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                     trajectory.settle_check_app(result, path=check_app_path)
                 if isinstance(result, str) and not result.startswith(_IMAGE_MARKER_PREFIX):
                     result += _write_check_note(name, args, mutated, trajectory)
+                    result += _shrink_note(name, args, mutated, size_before)
                     result += _repeat_failure_note(trajectory)
                 if on_trajectory_state:
                     on_trajectory_state()
