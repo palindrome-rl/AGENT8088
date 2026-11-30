@@ -22617,6 +22617,39 @@ def _secrets_step(trajectory, written: list):
         unmet="" if weak_only else "a credential is written in clear text in: " + ", ".join(names[:6]))
 
 
+MAX_UNSAVED_CODE_ASKS = 2
+
+
+def _reply_has_unsaved_code(trajectory, reply: str, request: str, written: list) -> bool:
+    """A text reply to a request for work carries a file's worth of code, or a command that would write one, that no
+    file this run wrote contains. The model believes it saved something it only showed. Asked at most
+    MAX_UNSAVED_CODE_ASKS times a request, and never when the code is already in a written file (a reply that
+    quotes what it saved)."""
+    if int(trajectory.data.get("unsaved_code_asks") or 0) >= MAX_UNSAVED_CODE_ASKS:
+        return False
+    if not completion_checks.asks_for_work(request):
+        return False
+    blocks = completion_checks.unsaved_code_blocks(reply)
+    if not blocks:
+        return False
+    saved = []
+    for path in written[-20:]:
+        try:
+            target = Path(path)
+            if target.is_file() and target.stat().st_size <= 2_000_000:
+                saved.append(target.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+    for block in blocks:
+        # The longest line is distinctive enough to say whether this block is in a file the run wrote.
+        probe = max((line.strip() for line in block.splitlines()), key=len, default="")
+        if len(probe) >= 12 and any(probe in text for text in saved):
+            continue
+        trajectory.data["unsaved_code_asks"] = int(trajectory.data.get("unsaved_code_asks") or 0) + 1
+        return True
+    return False
+
+
 def _reply_admits_unfinished(trajectory, reply: str, request: str) -> bool:
     """The reply says the work is unfinished AND the run shows it (or promised work, or no app yet)."""
     if not completion_checks.admits_unfinished_work(reply):
@@ -22856,7 +22889,9 @@ def _next_completion_nudge(budget, trajectory, *, reply: str, request: str, dept
     budget.observe(mark)
     written = trajectory.landed_paths()
     nudge = None
-    if depth == 0 and _reply_admits_unfinished(trajectory, reply, request):
+    if depth == 0 and _reply_has_unsaved_code(trajectory, reply, request, written):
+        nudge = completion_checks.unsaved_code_nudge()
+    if nudge is None and depth == 0 and _reply_admits_unfinished(trajectory, reply, request):
         nudge = completion_checks.Nudge(
             "unfinished",
             completion_checks.continue_text(
