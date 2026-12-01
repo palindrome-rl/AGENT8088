@@ -86,13 +86,60 @@ def test_names_are_unique_and_the_count_is_capped(registry, monkeypatch):
         registry.start("c", "x", "main", "native", _launch(made))
 
 
-def test_a_busy_port_is_never_reused(registry):
+def test_a_busy_port_is_never_reused_and_the_service_gets_another(registry):
     busy = socket.create_server(("127.0.0.1", 0))
+    asked = busy.getsockname()[1]
+    made = []
     try:
-        with pytest.raises(ValueError, match="already listens on port"):
-            registry.start("web", "x", "main", "native", _launch([]), port=busy.getsockname()[1])
+        service = registry.start("web", "x", "main", "native", _launch(made), port=asked)
+        assert service.port != asked and service.moved_from == asked
+        assert services.listening(service.handle.host_port)
     finally:
         busy.close()
+        for listener in made:
+            listener.stop()
+
+
+def test_the_port_the_command_spells_out_moves_with_the_service(registry):
+    busy = socket.create_server(("127.0.0.1", 0))
+    asked = busy.getsockname()[1]
+    seen = []
+
+    def launch(command, port, log_path):
+        seen.append((command, port))
+        log_path.write_text("", encoding="utf-8")
+        return services.Handle(stop=lambda: None, alive=lambda: True, host_port=port, ready=lambda: True)
+
+    try:
+        service = registry.start("web", f"python -m http.server {asked} --bind 127.0.0.1", "main", "native", launch,
+                                 port=asked)
+    finally:
+        busy.close()
+    command, port = seen[0]
+    assert port == service.port != asked
+    assert command == f"python -m http.server {port} --bind 127.0.0.1"
+
+
+def test_a_free_port_is_taken_as_asked(registry):
+    asked = services.free_port()
+    made = []
+    service = registry.start("web", f"serve {asked}", "main", "native", _launch(made), port=asked)
+    try:
+        assert service.port == asked and service.moved_from is None
+        assert service.command == f"serve {asked}"
+    finally:
+        made[0].stop()
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("serve 8080", "serve 9999"),
+    ("serve --port=8080", "serve --port=9999"),
+    ("serve :8080/x", "serve :9999/x"),
+    ("serve 18080 x8080 8080.5 v1.8080", "serve 18080 x8080 8080.5 v1.8080"),
+    ("serve {port}", "serve {port}"),
+])
+def test_only_a_whole_port_number_is_replaced(command, expected):
+    assert services.replace_port(command, 8080, 9999) == expected
 
 
 def test_an_owner_sees_and_stops_only_its_own(registry):
@@ -158,6 +205,19 @@ def test_the_tools_start_list_log_and_stop(tools):
     assert engine._exec_service("service_stop", {"name": "web"}) == "Stopped web." and made[0].stopped
     assert engine._exec_service("service_status", {}) == "No services are running."
     assert engine._exec_service("service_stop", {"name": "web"}).startswith("Error: no service named")
+
+
+def test_the_reply_says_when_the_asked_port_was_busy(tools):
+    engine, made = tools
+    busy = socket.create_server(("127.0.0.1", 0))
+    asked = busy.getsockname()[1]
+    try:
+        out = engine._exec_service("service_start", {"name": "web", "command": f"serve {asked}", "port": asked})
+    finally:
+        busy.close()
+    assert out.startswith("Service web is running and answering at http://127.0.0.1:")
+    assert f"Port {asked} was already in use" in out and "instead" in out
+    engine._exec_service("service_stop", {"name": "web"})
 
 
 def test_a_service_that_exits_is_reported_with_its_output(tools, monkeypatch):
