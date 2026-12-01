@@ -125,7 +125,7 @@ command is gone before the next one can test it. `service_start` runs a command 
 the same sandbox a shell command would, keeps it running, and waits until it
 answers on its port; `service_status`, `service_logs` and `service_stop` manage it.
 
-- **Port.** `{port}` in the command is replaced with a free port, also in `PORT`.
+- **Port.** `{port}` in the command is replaced with a free port, also in `PORT`. A port the model asks for that something on this computer already uses is never shared: the service gets a free port instead, the number the command spelled out is changed to it, and the reply says so.
   The service is reached from this computer at `http://127.0.0.1:<port>/`. On
   Docker and Linux nothing else can reach it. On Windows native and macOS the
   service binds its own address: the model is told to bind `127.0.0.1`, but a

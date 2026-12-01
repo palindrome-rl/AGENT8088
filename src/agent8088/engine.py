@@ -13792,6 +13792,9 @@ def _exec_service(name: str, args: dict) -> str:
     else:
         registry.stop(service.name)
         head = f"Service {service.name} exited before it answered. Its last output is below."
+    if service.moved_from:
+        head += (f" Port {service.moved_from} was already in use on this computer, so it was started on port "
+                 f"{service.port} instead; use the address above, not {service.moved_from}.")
     return head + (f"\n{_wrap_untrusted(log, f'service {service.name}')}" if log else "")
 
 
