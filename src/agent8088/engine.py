@@ -5690,6 +5690,17 @@ def _structured_text_argument(value, default="") -> str:
 RUNTIME_CONTEXT_HEADING = "\n\n## Runtime Context\n"
 
 
+# One line in the runtime context says which system the work runs on and where a file saved under a bare name lands, so a small model
+# does not invent paths. The shell tool already says it for commands; this covers the file tools. Off by default.
+ENVIRONMENT_FACTS = str(APP_CONFIG.get("environment_facts", "0")).strip().lower() in ("1", "true", "yes", "on")
+
+def _environment_facts_line() -> str:
+    """Which system the work runs on and where the file tools put a file given a bare name."""
+    system = {"win32": "Windows", "darwin": "macOS"}.get(sys.platform, "Linux")
+    return (f"- Files: this computer runs {system}. A file tool given a bare file name saves it in {ARTIFACTS_ROOT}; "
+            "give a full path to put it somewhere else, and use the paths the tools print rather than ones you assume.\n")
+
+
 def render_runtime_context(now=None, channel: str = "", chat_type: str = "") -> str:
     """Tell the model what day it is, and which model/channel it's running as.
 
@@ -5720,6 +5731,8 @@ def render_runtime_context(now=None, channel: str = "", chat_type: str = "") -> 
         "time-sensitive, or scheduled, search rather than answering from memory.\n",
         model_line,
     ]
+    if ENVIRONMENT_FACTS:
+        lines.append(_environment_facts_line())
     if channel:
         kind = "a direct message" if chat_type == "private" else "a group/channel"
         lines.append(f"- You are replying over the messaging gateway, on {channel}, in "

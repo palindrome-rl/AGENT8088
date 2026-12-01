@@ -56,6 +56,7 @@ The three write zones are checked in order: blocked → no-prompt → prompt. Se
 | `tool_selection` | Which tool schemas go on the wire for native function-calling. `hybrid` (default) sends the ~10 most relevant via keyword + embedding retrieval, falling back to `full` when the two signals disagree or embeddings are unavailable; `full` always sends every schema; `auto` enables hybrid only for the measured `provider:model` entries in `tool_selection_models`. `/tool-selection <mode>` changes it live. |
 | `tool_selection_models` | Comma-separated `provider:model` entries `tool_selection=auto` treats as measured-safe for hybrid mode. |
 | `context_window` | Token budget for history trimming. |
+| `environment_facts` | `0` | Add one line to the runtime context saying which system the work runs on (Windows, macOS or Linux) and that a file tool given a bare file name saves it in the artifacts folder (named in the line), so a small model does not invent paths for the file tools. The shell tool already carries the same facts for commands. |
 | `max_completion_tokens` | Global output-token ceiling when the active model has no reviewed limit or provider override. |
 | `chars_per_token` | Characters per token for the context-size estimate (default `4`). Code, JSON and Qwen tokenizers run nearer `3`; set it lower if requests are rejected for exceeding the context length. |
 | `model_base_url` | Endpoint used when no `provider.<name>` profile is active (legacy flat setting; the `OLLAMA_URL` environment variable also sets it). Default `http://localhost:11434/v1`. |
