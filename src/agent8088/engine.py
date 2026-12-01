@@ -22909,6 +22909,10 @@ def _auto_qa_step(trajectory):
         unmet="the project's tests failed after the last change")
 
 
+# A completion reminder repeated with no tool run in between names its open item in one short line, and from the third time offers a way to
+# finish instead of the same demand. The wording of the first reminder and of the second is as before. Off by default.
+CONCRETE_REPEAT_REMINDER = str(APP_CONFIG.get("concrete_repeat_reminder", "0")).strip().lower() in ("1", "true", "yes", "on")
+
 def _completion_nudge_text(trajectory, nudge) -> tuple[str, bool]:
     """The text to send for a completion check, and whether it repeats the last one.
 
@@ -22919,9 +22923,11 @@ def _completion_nudge_text(trajectory, nudge) -> tuple[str, bool]:
     ops = len(trajectory.data.get("operations") or [])
     last = trajectory.data.get("last_completion_nudge") or {}
     goal = str(trajectory.data.get("goal") or "")[:200]
-    trajectory.data["last_completion_nudge"] = {"kind": nudge.kind, "ops": ops, "goal": goal}
-    if last.get("kind") == nudge.kind and last.get("ops") == ops and last.get("goal") == goal:
-        return completion_checks.escalated_text(nudge), True
+    same = last.get("kind") == nudge.kind and last.get("ops") == ops and last.get("goal") == goal
+    repeats = int(last.get("repeats") or 0) + 1 if same else 0
+    trajectory.data["last_completion_nudge"] = {"kind": nudge.kind, "ops": ops, "goal": goal, "repeats": repeats}
+    if same:
+        return completion_checks.escalated_text(nudge, repeats, concise=CONCRETE_REPEAT_REMINDER), True
     return nudge.text, False
 
 
