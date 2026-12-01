@@ -57,6 +57,7 @@ class Service:
     log_path: Path
     handle: Handle
     started: float = field(default_factory=time.time)
+    moved_from: int | None = None   # the port that was asked for but busy (this one got another)
 
     @property
     def url(self) -> str:
@@ -82,6 +83,14 @@ def listening(port: int, timeout: float = 0.5) -> bool:
             return True
     except OSError:
         return False
+
+
+def replace_port(command: str, old: int, new: int) -> str:
+    """`command` with the port number it spelled out (`http.server 8080`, `--port=8080`) changed to `new`.
+
+    Only a whole number counts: 8080 in `x8080` or `18080` stays. A command that takes the port from {port} or PORT
+    has none to change."""
+    return re.sub(rf"(?<![\w.]){old}(?![\w.])", str(new), str(command))
 
 
 def held_open(port: int, seconds: float = 1.5) -> bool:
@@ -146,14 +155,18 @@ class Registry:
             port = int(port) if port else free_port()
             if not 1024 <= port <= 65535:
                 raise ValueError("use a port from 1024 to 65535, or leave it out to get a free one")
+            moved_from = None
             if listening(port):
-                raise ValueError(f"something on this computer already listens on port {port}; "
-                                 "leave the port out to get a free one")
+                # A busy port is never shared (the model would test whatever else answers there), and it is no reason
+                # to fail: leftovers from earlier sessions sit on the usual ones (8000, 8080). Take a free port, and
+                # carry the number the command spelled out over to it.
+                moved_from, port = port, free_port()
+                command = replace_port(command, moved_from, port)
             self.log_dir.mkdir(parents=True, exist_ok=True)
             log_path = self.log_dir / f"{self.pid}-{name}.log"
             log_path.write_bytes(b"")
             handle = launch(command, port, log_path)
-            service = Service(name, command, owner, port, backend, log_path, handle)
+            service = Service(name, command, owner, port, backend, log_path, handle, moved_from=moved_from)
             self.services[name] = service
             self._save()
         if wait:
