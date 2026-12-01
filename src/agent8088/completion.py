@@ -1508,6 +1508,36 @@ UNFINISHED_ASK = (
     "If you are blocked, say exactly what is missing.")
 EMPTY_REPLY_ASK = ("Your last reply was empty. Continue the task: call the next tool, or reply "
                    "in plain text if you are finished.")
+_NOT_THERE_RE = re.compile(r"points at local files that are not there:\s*([^;()]+)", re.IGNORECASE)
+
+
+def missing_file_hint(problems: dict) -> str:
+    """The first local file a recorded write problem says is missing ("game.js"), or "". Names the next small step."""
+    for message in (problems or {}).values():
+        found = _NOT_THERE_RE.search(str(message))
+        if found:
+            name = found.group(1).split(",")[0].strip().rstrip(".")
+            if name:
+                return name
+    return ""
+
+
+def empty_reply_ask(attempt: int, hint: str = "") -> str:
+    """The reminder after an empty reply, by how many came in a row.
+
+    The first is the usual one. The same text sent again got the same empty reply (a model that spends its output on
+    reasoning does so again), so each later one asks for less: one small call that names the next step, then a way out
+    that is not another empty reply."""
+    if attempt <= 1:
+        return EMPTY_REPLY_ASK
+    step = f" The next step is to write {hint}." if hint else ""
+    if attempt == 2:
+        return (f"Your last two replies were empty.{step} Make exactly one tool call now and keep it small (under about "
+                "40 lines of content). Do not think out loud first.")
+    return (f"Your last {attempt} replies were empty.{step} Either make one very small tool call (under about 20 lines), or, "
+            "if you cannot go on, say in one plain sentence what is stopping you and finish.")
+
+
 VERIFY_ASK = ("Continue, and also run what you changed: inspect or test the changed result with one "
               "suitable command, fix anything that fails, then reply. If it cannot be run here, say so plainly.")
 
