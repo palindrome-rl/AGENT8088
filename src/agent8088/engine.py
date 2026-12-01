@@ -739,6 +739,9 @@ COMPLETION_VISUAL_LOOK = str(APP_CONFIG.get("completion_visual_look", "1")).stri
 # script that does not parse) sends the final reply back once per set of problems. 0 turns it off.
 COMPLETION_WRITE_PROBLEMS = str(APP_CONFIG.get("completion_write_problems", "1")).strip().lower() in (
     "1", "true", "yes", "on")
+# At the end of every run, however it ends, one note names what the write check and the page checks still find broken in the pages the run wrote
+# (a script never written, one that does not parse, two scripts declaring the same name). Reporting only: nothing is sent back to the model. Off by default.
+EXIT_INTEGRITY_NOTE = str(APP_CONFIG.get("exit_integrity_note", "0")).strip().lower() in ("1", "true", "yes", "on")
 # Eval mode: a run judged on what it leaves on disk (a measured experiment, a comparison) gets none of the steps that
 # cannot change that: the last-stretch ask to stop and write the answer, the optional look at a page, a screenshot no
 # test asked for. Every check whose result can lead to a fix stays. `full` (the default) changes nothing.
@@ -23313,6 +23316,19 @@ def _trace_held_answer(trace: list, trajectory, answer: str, turn=None) -> None:
         trace.append(step)
 
 
+def _exit_integrity_note(trajectory) -> str:
+    """The end-of-run line for pages that are still broken as delivered, or "". Read-only; runs on every way a run finishes."""
+    if not EXIT_INTEGRITY_NOTE or trajectory is None:
+        return ""
+    from agent8088 import integrity
+    try:
+        _recheck_write_problems(trajectory)
+        pages = [p for p in trajectory.landed_paths() if str(p).lower().endswith(integrity.PAGE_SUFFIXES)]
+        return integrity.exit_problems(trajectory.write_problems(), pages)
+    except (OSError, ValueError):
+        return ""
+
+
 def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str:
     """The controller's end-of-run notes, on every way a run can finish: an
     unverified change, the task-state review, and where any writes landed."""
@@ -23358,6 +23374,8 @@ def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str
     if trajectory is not None and trajectory.check_failing():
         which = trajectory.failing_check_note(display_filter=_mask_system_content)
         notes.append(f"{CHECKS_FAILED_NOTE} {which}" if which else CHECKS_FAILED_NOTE)
+    if integrity_note := _exit_integrity_note(trajectory):
+        notes.append(integrity_note)
     if mirror_note:
         notes.append(mirror_note)
     location_note = (_workspace_note(trajectory, probe_backend=False) if read_only else _workspace_note(trajectory))
