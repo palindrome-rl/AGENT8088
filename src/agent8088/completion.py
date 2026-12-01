@@ -1484,6 +1484,7 @@ _NEXT_TOOL = {
     "look": "screenshot_page", "subgoals": "write_file or edit_file", "unfinished": "write_file or edit_file",
     "failing_check": "edit_file", "hands_back": "execute_shell", "grounding": "web_search",
     "write_problem": "write_file or edit_file",
+    "render": "edit_file",
 }
 
 

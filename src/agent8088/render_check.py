@@ -52,6 +52,7 @@ class Render:
     blocked: list = field(default_factory=list)
     animating: bool = False
     layout: dict = field(default_factory=dict)
+    input_change: float | None = None    # share of the picture that changed after a click and a few key presses
 
 
 # --- well-formedness -----------------------------------------------------------------------------------
@@ -249,6 +250,7 @@ def issues_note(layout) -> str:
     return "; ".join(parts)
 
 
+INPUT_CHANGE_SHARE = 0.0005    # a picture that changes less than this share after a click and key presses did not react
 BLANK_INK_SHARE = 0.003      # a render with less than this share of non-background pixels counts as blank
 
 
@@ -263,6 +265,9 @@ def auto_findings(render, ink: float) -> str:
     issues = (render.layout or {}).get("issues") or {}
     if ink < BLANK_INK_SHARE and not render.animating and not int(issues.get("textItems") or 0):
         parts.append("the picture is blank (nothing is drawn on the page)")
+    change = getattr(render, "input_change", None)
+    if change is not None and change < INPUT_CHANGE_SHARE and not render.animating:
+        parts.append("a click in the middle and the Space, Enter and right-arrow keys changed nothing on the page")
     for note in (layout_note(render.layout), issues_note(render.layout)):
         if note:
             parts.append(note)
@@ -280,7 +285,7 @@ def _wrapper_html(relative: str) -> str:
 
 def _worker(root: Path, relative: str, as_image: bool, out_png: Path, width: int, height: int,
             wait_ms: int, full_page: bool, timeout: float, deny, out: dict, executable,
-            extra: bool = False) -> None:
+            extra: bool = False, input_probe: bool = False) -> None:
     from playwright.sync_api import sync_playwright
 
     page_errors, console_errors, blocked = [], [], []
@@ -342,6 +347,23 @@ def _worker(root: Path, relative: str, as_image: bool, out_png: Path, width: int
                             out["layout"]["issues"] = tab.evaluate(ISSUE_PROBE)
                         except Exception:  # noqa: BLE001 -- optional, like the first probe
                             pass
+                if input_probe and not as_image and not out.get("animating"):
+                    # A click in the middle and a few common keys, then the same picture again: a page that shows no sign of
+                    # having heard any of them. A fact about the picture, not a judgement; the caller words it softly.
+                    try:
+                        before = out_png.with_name(out_png.stem + ".before.png")
+                        after = out_png.with_name(out_png.stem + ".after.png")
+                        tab.screenshot(path=str(before), full_page=False)
+                        tab.mouse.click(width // 2, height // 2)
+                        for key in ("Space", "Enter", "ArrowRight"):
+                            tab.keyboard.press(key)
+                        tab.wait_for_timeout(400)
+                        tab.screenshot(path=str(after), full_page=False)
+                        out["input_change"] = diff_share(before, after)
+                        before.unlink(missing_ok=True)
+                        after.unlink(missing_ok=True)
+                    except Exception:  # noqa: BLE001 -- optional
+                        pass
             finally:
                 browser.close()
     except Exception as exc:  # noqa: BLE001 -- reported as an unavailable render
@@ -356,7 +378,8 @@ def _worker(root: Path, relative: str, as_image: bool, out_png: Path, width: int
 
 
 def render_file(path: Path, out_png: Path, *, width: int, height: int, wait_ms: int, full_page: bool,
-                timeout: float, deny: Callable[[str], bool] | None = None, extra_probe: bool = False) -> Render:
+                timeout: float, deny: Callable[[str], bool] | None = None, extra_probe: bool = False,
+                input_probe: bool = False) -> Render:
     """Render `path` to `out_png`. Never raises: an environment problem is an "unavailable" Render."""
     path = Path(path)
     suffix = path.suffix.lower()
@@ -372,7 +395,7 @@ def render_file(path: Path, out_png: Path, *, width: int, height: int, wait_ms: 
     out: dict = {}
     worker = threading.Thread(target=_worker, daemon=True, args=(
         root, relative, suffix in IMAGE_SUFFIXES, out_png, width, height, wait_ms, full_page, timeout, deny,
-        out, executable, extra_probe))
+        out, executable, extra_probe, input_probe))
     started = time.time()
     worker.start()
     worker.join(timeout + 15)
@@ -384,4 +407,5 @@ def render_file(path: Path, out_png: Path, *, width: int, height: int, wait_ms: 
                       page_errors=out.get("page_errors", []), console_errors=out.get("console_errors", []),
                       blocked=out.get("blocked", []))
     return Render("ok", png=out_png, page_errors=out["page_errors"], console_errors=out["console_errors"],
-                  blocked=out["blocked"], animating=bool(out.get("animating")), layout=out.get("layout") or {})
+                  blocked=out["blocked"], animating=bool(out.get("animating")), layout=out.get("layout") or {},
+                  input_change=out.get("input_change"))

@@ -22960,6 +22960,74 @@ def _recheck_write_problems(trajectory) -> None:
         trajectory.recheck_write_problems(lambda path: write_checks.check_file(Path(path), node))
 
 
+# Before a final reply is accepted for a run that wrote a page, the harness renders the page itself (and clicks it and presses a few keys) and,
+# if something measurable is wrong, sends the reply back with the findings. At most completion_render_gate_rounds times (default 2), only when the
+# page changed since the last render, never while the write check still reports it, not in the last stretch of the clock, and a render that does
+# not work ends it for the run. Whatever is still wrong at the end is named in the notes. Off by default.
+COMPLETION_RENDER_GATE = str(APP_CONFIG.get("completion_render_gate", "0")).strip().lower() in ("1", "true", "yes", "on")
+COMPLETION_RENDER_GATE_ROUNDS = max(1, _config_int("completion_render_gate_rounds", 2))
+
+def _render_gate_step(trajectory, written: list):
+    """The harness renders the page this run wrote; if something measurable is wrong, a Nudge with the findings. Else None."""
+    if not COMPLETION_RENDER_GATE or trajectory is None or _answer_time(_active_budget):
+        return None
+    state = trajectory.data.setdefault("render_gate", {"rounds": 0, "key": "", "findings": "", "path": "", "off": False})
+    if state["off"] or state["rounds"] >= COMPLETION_RENDER_GATE_ROUNDS:
+        return None
+    roots = [PROJECT_ROOT, ARTIFACTS_ROOT, Path.cwd()]
+    targets = app_check.deliverable_targets(
+        written, roots, reference_pages=getattr(trajectory, "data", {}).get("reference_paths", []))
+    pages = [t for t in targets if t.suffix.lower() in render_check.PAGE_SUFFIXES and t.is_file()]
+    if not pages:
+        return None
+    page = next((t for t in pages if t.name.lower() == "index.html"), pages[0])
+    _recheck_write_problems(trajectory)
+    if any(Path(str(p)).name == page.name for p in trajectory.write_problems()):
+        return None      # the write-problems check speaks for a page that is still broken
+    key = _page_content_key(page)
+    if not key or key == state["key"]:
+        return None      # this exact page was already checked
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="a8088_gate_") as folder:
+        png = Path(folder) / "page.png"
+        render = render_check.render_file(page, png, width=SCREENSHOT_WIDTH, height=SCREENSHOT_HEIGHT,
+                                          wait_ms=min(800, SCREENSHOT_MAX_WAIT_MS), full_page=False,
+                                          timeout=min(SCREENSHOT_TIMEOUT, 20), deny=_smoke_path_denied,
+                                          extra_probe=True, input_probe=True)
+        if render.status != "ok":
+            state["off"] = True
+            return None
+        try:
+            findings = render_check.auto_findings(render, render_check.ink_share(png))
+        except (OSError, ValueError):
+            state["off"] = True
+            return None
+    state.update(key=key, findings=findings, path=str(page))
+    if not findings:
+        return None
+    state["rounds"] += 1
+    return completion_checks.Nudge(
+        "render",
+        completion_checks.continue_text(
+            f"The harness rendered {page.name} and measured this: {findings}.",
+            "Continue: fix what is wrong with edit_file or write_file, then reply. If it is as you intended, say so in one line "
+            "and give your final answer."),
+        unmet=f"the rendered page still shows: {findings}")
+
+
+def _render_gate_note(trajectory) -> str:
+    """The end-of-run line for what the render gate found and the page still shows (the same page content as when it looked)."""
+    if not COMPLETION_RENDER_GATE or trajectory is None:
+        return ""
+    state = trajectory.data.get("render_gate") or {}
+    if not state.get("findings") or not state.get("path"):
+        return ""
+    page = Path(state["path"])
+    if _page_content_key(page) != state.get("key"):
+        return ""
+    return f"Render check ({page.name}): {state['findings']}."
+
+
 def _visual_look_step(trajectory, written: list, request: str):
     """Ask once to look at a page or image this run built, when the request is about how it looks and nothing has looked at it."""
     if eval_mode() or not COMPLETION_VISUAL_LOOK or not completion_checks.wants_visual_result(request):
@@ -23162,6 +23230,8 @@ def _next_completion_nudge(budget, trajectory, *, reply: str, request: str, dept
                 "Ask the user only for what only they can do; if you are blocked, "
                 "say exactly what is missing."),
             unmet="the reply hands the work back to the user instead of doing it")
+    if nudge is None and depth == 0:
+        nudge = _render_gate_step(trajectory, written)
     if nudge is None and depth == 0:
         nudge = _visual_look_step(trajectory, written, request)
     if nudge is None:
@@ -23482,6 +23552,8 @@ def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str
         notes.append(f"Task-state note: {unmet}")
     if trajectory is not None and (smoke := trajectory.smoke_review()):
         notes.append(f"Smoke test: {smoke}")
+    if gate_note := _render_gate_note(trajectory):
+        notes.append(gate_note)
     if trajectory is not None and (backend_line := trajectory.backend_check_line()):
         notes.append(backend_line)
     if trajectory is not None and (backend := trajectory.backend_note()):
