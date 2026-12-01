@@ -1487,15 +1487,31 @@ _NEXT_TOOL = {
 }
 
 
-def escalated_text(nudge: "Nudge") -> str:
+def _short_item(item: str, limit: int = 150) -> str:
+    """The open item on one short line: a long request sentence pasted whole is not something a model acts on."""
+    item = re.sub(r"\s+", " ", item or "").strip()
+    if len(item) <= limit:
+        return item
+    cut = item[:limit].rsplit(" ", 1)[0].rstrip(" ,;:")
+    return cut + " ..."
+
+
+def escalated_text(nudge: "Nudge", repeats: int = 1, concise: bool = False) -> str:
     """A repeated completion check, said specifically.
 
     Small models in our tests answered the same generic reminder five times in a row with a short promise and no
-    tool call. The second time a check fires with no tool run in between, it names the open item and the tool."""
+    tool call. The second time a check fires with no tool run in between, it names the open item and the tool.
+    With `concise`, the item is shortened to one line, and from the third repeat on the model is also given a way out
+    (say what is stopping it and finish) instead of the same demand again."""
     item = (nudge.unmet or "").strip() or "the item in the previous reminder"
     tool = _NEXT_TOOL.get(nudge.kind, "the tool for the next step")
-    return (f"This is the same reminder as before, and your last reply called no tool, so nothing changed. "
+    if concise:
+        item = _short_item(item)
+    text = (f"This is the same reminder as before, and your last reply called no tool, so nothing changed. "
             f"Still open: {item}. Call {tool} now. A reply that only says what you will do does not do it.")
+    if concise and repeats >= 2:
+        text += (" If you cannot do this, say in one sentence exactly what is stopping you, and give your final answer.")
+    return text
 
 
 def continue_text(problem: str, ask: str) -> str:
