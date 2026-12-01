@@ -739,6 +739,9 @@ COMPLETION_VISUAL_LOOK = str(APP_CONFIG.get("completion_visual_look", "1")).stri
 # script that does not parse) sends the final reply back once per set of problems. 0 turns it off.
 COMPLETION_WRITE_PROBLEMS = str(APP_CONFIG.get("completion_write_problems", "1")).strip().lower() in (
     "1", "true", "yes", "on")
+# At the end of every run, however it ends, one note names what the write check and the page checks still find broken in the pages the run wrote
+# (a script never written, one that does not parse, two scripts declaring the same name). Reporting only: nothing is sent back to the model. Off by default.
+EXIT_INTEGRITY_NOTE = str(APP_CONFIG.get("exit_integrity_note", "0")).strip().lower() in ("1", "true", "yes", "on")
 # Eval mode: a run judged on what it leaves on disk (a measured experiment, a comparison) gets none of the steps that
 # cannot change that: the last-stretch ask to stop and write the answer, the optional look at a page, a screenshot no
 # test asked for. Every check whose result can lead to a fix stays. `full` (the default) changes nothing.
@@ -5687,6 +5690,17 @@ def _structured_text_argument(value, default="") -> str:
 RUNTIME_CONTEXT_HEADING = "\n\n## Runtime Context\n"
 
 
+# One line in the runtime context says which system the work runs on and where a file saved under a bare name lands, so a small model
+# does not invent paths. The shell tool already says it for commands; this covers the file tools. Off by default.
+ENVIRONMENT_FACTS = str(APP_CONFIG.get("environment_facts", "0")).strip().lower() in ("1", "true", "yes", "on")
+
+def _environment_facts_line() -> str:
+    """Which system the work runs on and where the file tools put a file given a bare name."""
+    system = {"win32": "Windows", "darwin": "macOS"}.get(sys.platform, "Linux")
+    return (f"- Files: this computer runs {system}. A file tool given a bare file name saves it in {ARTIFACTS_ROOT}; "
+            "give a full path to put it somewhere else, and use the paths the tools print rather than ones you assume.\n")
+
+
 def render_runtime_context(now=None, channel: str = "", chat_type: str = "") -> str:
     """Tell the model what day it is, and which model/channel it's running as.
 
@@ -5717,6 +5731,8 @@ def render_runtime_context(now=None, channel: str = "", chat_type: str = "") -> 
         "time-sensitive, or scheduled, search rather than answering from memory.\n",
         model_line,
     ]
+    if ENVIRONMENT_FACTS:
+        lines.append(_environment_facts_line())
     if channel:
         kind = "a direct message" if chat_type == "private" else "a group/channel"
         lines.append(f"- You are replying over the messaging gateway, on {channel}, in "
@@ -17572,6 +17588,10 @@ def _escape_invalid_backslashes(raw: str) -> str:
     return "".join(out)
 
 
+# Tool arguments that a strict JSON parse rejects but that are clearly one call (a bare key, single quotes, the ARGS marker in front,
+# a sentence after the closing brace) are repaired, never guessed: a reply cut off mid-value still fails as before. Off by default.
+LENIENT_TOOL_ARGS = str(APP_CONFIG.get("lenient_tool_args", "0")).strip().lower() in ("1", "true", "yes", "on")
+
 def _loads_tool_args(raw: str):
     """json.loads for model-emitted arguments, tolerant of unescaped newlines.
 
@@ -17581,7 +17601,15 @@ def _loads_tool_args(raw: str):
     try:
         parsed = json.loads(raw)
     except ValueError:
-        parsed = json.loads(_escape_control_chars_in_strings(_escape_invalid_backslashes(raw)))
+        try:
+            parsed = json.loads(_escape_control_chars_in_strings(_escape_invalid_backslashes(raw)))
+        except ValueError:
+            from agent8088 import lenient_args
+            recovered = lenient_args.recover(raw) if LENIENT_TOOL_ARGS else None
+            if recovered is None:
+                raise
+            _log.info("tool arguments repaired (%d characters)", len(raw))
+            parsed = recovered
     return _unwrap_args_envelope(parsed)
 
 
@@ -22844,11 +22872,172 @@ def _write_check_note(name: str, args: dict, mutated: bool, trajectory) -> str:
     return f"\n[check: {target.name}: {problem}. Fix it before going on.]" if problem else ""
 
 
+# After a write to a page (or the script or stylesheet it loads) lands, the harness renders the page itself and adds the measurable findings to
+# the tool result in one line: a page error, a blank picture, a page that scrolls, text cut off by its box or outside the window, text hard
+# to read, empty bordered boxes. Quiet when there is nothing to say. At most auto_render_max renders per run, one per auto_render_every_edits
+# changes, never while the write check still reports a problem with the page. Reporting only. Off by default.
+AUTO_RENDER_CHECKS = str(APP_CONFIG.get("auto_render_checks", "0")).strip().lower() in ("1", "true", "yes", "on")
+AUTO_RENDER_MAX = max(1, _config_int("auto_render_max", 6))
+AUTO_RENDER_EVERY = max(1, _config_int("auto_render_every_edits", 2))
+
+_AUTO_RENDER_SUFFIXES = frozenset((".html", ".htm", ".js", ".mjs", ".css"))
+
+
+def _page_for_write(target: Path, trajectory) -> Path | None:
+    """The page a write belongs to: the page itself, or the newest page this run wrote in the same folder tree."""
+    if target.suffix.lower() in render_check.PAGE_SUFFIXES:
+        return target
+    for path in reversed(trajectory.landed_paths()):
+        page = Path(str(path))
+        if page.suffix.lower() in render_check.PAGE_SUFFIXES and page.is_file() and (
+                page.parent == target.parent or page.parent in target.parents):
+            return page
+    return None
+
+
+def _page_content_key(page: Path) -> str:
+    """Changes when the page or a local script or stylesheet it loads changes."""
+    parts = []
+    try:
+        text = page.read_text(encoding="utf-8-sig", errors="replace")
+        parts.append(f"{page.name}:{len(text)}:{hash(text)}")
+        for ref in re.findall(r"""(?:src|href)\s*=\s*["']([^"'#?]+)""", text, re.IGNORECASE):
+            if re.match(r"^(?:[a-z][a-z0-9+.-]*:|//)", ref, re.IGNORECASE):
+                continue
+            local = page.parent / ref
+            if local.is_file() and local.suffix.lower() in (".js", ".mjs", ".css"):
+                body = local.read_text(encoding="utf-8-sig", errors="replace")
+                parts.append(f"{ref}:{len(body)}:{hash(body)}")
+    except OSError:
+        return ""
+    return "|".join(parts)
+
+
+def _auto_render_note(name: str, args: dict, mutated: bool, trajectory) -> str:
+    """After a page (or its script or stylesheet) was written: the page rendered by the harness, and what is measurably wrong, in one line.
+
+    "" when switched off, when the write was not a page file, while the write check still reports the page, when too little changed
+    since the last render, when the budget is spent or no browser is installed, and when the page looks fine."""
+    if (not AUTO_RENDER_CHECKS or trajectory is None or name not in _WRITE_CHECK_TOOLS or not mutated
+            or str(args.get("mode") or "").lower() == "append"):
+        return ""
+    filename = str(args.get("filename") or "")
+    if not filename:
+        return ""
+    try:
+        target = resolve_write_path(filename).resolve()
+    except (OSError, ValueError, RuntimeError):
+        return ""
+    if target.suffix.lower() not in _AUTO_RENDER_SUFFIXES or not target.is_file():
+        return ""
+    page = _page_for_write(target, trajectory)
+    if page is None:
+        return ""
+    state = trajectory.data.setdefault("auto_render", {"n": 0, "last_mut": -999, "key": "", "off": False})
+    mutations = trajectory.mutation_count()
+    if state["off"] or state["n"] >= AUTO_RENDER_MAX:
+        return ""
+    if state["n"] and mutations - state["last_mut"] < AUTO_RENDER_EVERY:
+        return ""
+    _recheck_write_problems(trajectory)
+    if any(Path(str(p)).name == page.name for p in trajectory.write_problems()):
+        return ""
+    key = _page_content_key(page)
+    if not key or key == state["key"]:
+        return ""
+    state.update(n=state["n"] + 1, last_mut=mutations, key=key)
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="a8088_render_") as folder:
+        png = Path(folder) / "page.png"
+        render = render_check.render_file(page, png, width=SCREENSHOT_WIDTH, height=SCREENSHOT_HEIGHT,
+                                          wait_ms=min(800, SCREENSHOT_MAX_WAIT_MS), full_page=False,
+                                          timeout=min(SCREENSHOT_TIMEOUT, 20), deny=_smoke_path_denied,
+                                          extra_probe=True)
+        if render.status != "ok":
+            state["off"] = True      # no browser, or it would not run here: do not try again this run
+            return ""
+        try:
+            findings = render_check.auto_findings(render, render_check.ink_share(png))
+        except (OSError, ValueError):
+            return ""
+    if not findings:
+        return ""
+    return f"\n[render: {page.name}: {findings}. Fix what is wrong before going on, or say why it is as intended.]"
+
+
 def _recheck_write_problems(trajectory) -> None:
     """Check again every file with a recorded problem, so a problem fixed since (by any tool) no longer counts."""
     if trajectory is not None and trajectory.write_problems():
         node = _write_check_node()
         trajectory.recheck_write_problems(lambda path: write_checks.check_file(Path(path), node))
+
+
+# Before a final reply is accepted for a run that wrote a page, the harness renders the page itself (and clicks it and presses a few keys) and,
+# if something measurable is wrong, sends the reply back with the findings. At most completion_render_gate_rounds times (default 2), only when the
+# page changed since the last render, never while the write check still reports it, not in the last stretch of the clock, and a render that does
+# not work ends it for the run. Whatever is still wrong at the end is named in the notes. Off by default.
+COMPLETION_RENDER_GATE = str(APP_CONFIG.get("completion_render_gate", "0")).strip().lower() in ("1", "true", "yes", "on")
+COMPLETION_RENDER_GATE_ROUNDS = max(1, _config_int("completion_render_gate_rounds", 2))
+
+def _render_gate_step(trajectory, written: list):
+    """The harness renders the page this run wrote; if something measurable is wrong, a Nudge with the findings. Else None."""
+    if not COMPLETION_RENDER_GATE or trajectory is None or _answer_time(_active_budget):
+        return None
+    state = trajectory.data.setdefault("render_gate", {"rounds": 0, "key": "", "findings": "", "path": "", "off": False})
+    if state["off"] or state["rounds"] >= COMPLETION_RENDER_GATE_ROUNDS:
+        return None
+    roots = [PROJECT_ROOT, ARTIFACTS_ROOT, Path.cwd()]
+    targets = app_check.deliverable_targets(
+        written, roots, reference_pages=getattr(trajectory, "data", {}).get("reference_paths", []))
+    pages = [t for t in targets if t.suffix.lower() in render_check.PAGE_SUFFIXES and t.is_file()]
+    if not pages:
+        return None
+    page = next((t for t in pages if t.name.lower() == "index.html"), pages[0])
+    _recheck_write_problems(trajectory)
+    if any(Path(str(p)).name == page.name for p in trajectory.write_problems()):
+        return None      # the write-problems check speaks for a page that is still broken
+    key = _page_content_key(page)
+    if not key or key == state["key"]:
+        return None      # this exact page was already checked
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="a8088_gate_") as folder:
+        png = Path(folder) / "page.png"
+        render = render_check.render_file(page, png, width=SCREENSHOT_WIDTH, height=SCREENSHOT_HEIGHT,
+                                          wait_ms=min(800, SCREENSHOT_MAX_WAIT_MS), full_page=False,
+                                          timeout=min(SCREENSHOT_TIMEOUT, 20), deny=_smoke_path_denied,
+                                          extra_probe=True, input_probe=True)
+        if render.status != "ok":
+            state["off"] = True
+            return None
+        try:
+            findings = render_check.auto_findings(render, render_check.ink_share(png))
+        except (OSError, ValueError):
+            state["off"] = True
+            return None
+    state.update(key=key, findings=findings, path=str(page))
+    if not findings:
+        return None
+    state["rounds"] += 1
+    return completion_checks.Nudge(
+        "render",
+        completion_checks.continue_text(
+            f"The harness rendered {page.name} and measured this: {findings}.",
+            "Continue: fix what is wrong with edit_file or write_file, then reply. If it is as you intended, say so in one line "
+            "and give your final answer."),
+        unmet=f"the rendered page still shows: {findings}")
+
+
+def _render_gate_note(trajectory) -> str:
+    """The end-of-run line for what the render gate found and the page still shows (the same page content as when it looked)."""
+    if not COMPLETION_RENDER_GATE or trajectory is None:
+        return ""
+    state = trajectory.data.get("render_gate") or {}
+    if not state.get("findings") or not state.get("path"):
+        return ""
+    page = Path(state["path"])
+    if _page_content_key(page) != state.get("key"):
+        return ""
+    return f"Render check ({page.name}): {state['findings']}."
 
 
 def _visual_look_step(trajectory, written: list, request: str):
@@ -22863,6 +23052,18 @@ def _visual_look_step(trajectory, written: list, request: str):
     if not trajectory.ask_to_look():
         return None
     return completion_checks.Nudge("look", completion_checks.VISUAL_LOOK_ASK)
+
+
+# After an empty reply, the reminder asks for less each time it has to be repeated (one small call naming the next step, then a way to
+# finish) instead of sending the same words again. Off by default.
+ESCALATING_EMPTY_RETRY = str(APP_CONFIG.get("escalating_empty_retry", "0")).strip().lower() in ("1", "true", "yes", "on")
+
+def _empty_reply_text(trajectory, attempt: int) -> str:
+    """The reminder to send after an empty reply: the usual one, or the escalating one when that is switched on."""
+    if not ESCALATING_EMPTY_RETRY:
+        return completion_checks.EMPTY_REPLY_ASK
+    hint = completion_checks.missing_file_hint(trajectory.write_problems()) if trajectory is not None else ""
+    return completion_checks.empty_reply_ask(attempt, hint)
 
 
 def _auto_qa_step(trajectory):
@@ -22909,6 +23110,10 @@ def _auto_qa_step(trajectory):
         unmet="the project's tests failed after the last change")
 
 
+# A completion reminder repeated with no tool run in between names its open item in one short line, and from the third time offers a way to
+# finish instead of the same demand. The wording of the first reminder and of the second is as before. Off by default.
+CONCRETE_REPEAT_REMINDER = str(APP_CONFIG.get("concrete_repeat_reminder", "0")).strip().lower() in ("1", "true", "yes", "on")
+
 def _completion_nudge_text(trajectory, nudge) -> tuple[str, bool]:
     """The text to send for a completion check, and whether it repeats the last one.
 
@@ -22919,9 +23124,11 @@ def _completion_nudge_text(trajectory, nudge) -> tuple[str, bool]:
     ops = len(trajectory.data.get("operations") or [])
     last = trajectory.data.get("last_completion_nudge") or {}
     goal = str(trajectory.data.get("goal") or "")[:200]
-    trajectory.data["last_completion_nudge"] = {"kind": nudge.kind, "ops": ops, "goal": goal}
-    if last.get("kind") == nudge.kind and last.get("ops") == ops and last.get("goal") == goal:
-        return completion_checks.escalated_text(nudge), True
+    same = last.get("kind") == nudge.kind and last.get("ops") == ops and last.get("goal") == goal
+    repeats = int(last.get("repeats") or 0) + 1 if same else 0
+    trajectory.data["last_completion_nudge"] = {"kind": nudge.kind, "ops": ops, "goal": goal, "repeats": repeats}
+    if same:
+        return completion_checks.escalated_text(nudge, repeats, concise=CONCRETE_REPEAT_REMINDER), True
     return nudge.text, False
 
 
@@ -23035,6 +23242,8 @@ def _next_completion_nudge(budget, trajectory, *, reply: str, request: str, dept
                 "Ask the user only for what only they can do; if you are blocked, "
                 "say exactly what is missing."),
             unmet="the reply hands the work back to the user instead of doing it")
+    if nudge is None and depth == 0:
+        nudge = _render_gate_step(trajectory, written)
     if nudge is None and depth == 0:
         nudge = _visual_look_step(trajectory, written, request)
     if nudge is None:
@@ -23313,6 +23522,19 @@ def _trace_held_answer(trace: list, trajectory, answer: str, turn=None) -> None:
         trace.append(step)
 
 
+def _exit_integrity_note(trajectory) -> str:
+    """The end-of-run line for pages that are still broken as delivered, or "". Read-only; runs on every way a run finishes."""
+    if not EXIT_INTEGRITY_NOTE or trajectory is None:
+        return ""
+    from agent8088 import integrity
+    try:
+        _recheck_write_problems(trajectory)
+        pages = [p for p in trajectory.landed_paths() if str(p).lower().endswith(integrity.PAGE_SUFFIXES)]
+        return integrity.exit_problems(trajectory.write_problems(), pages)
+    except (OSError, ValueError):
+        return ""
+
+
 def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str:
     """The controller's end-of-run notes, on every way a run can finish: an
     unverified change, the task-state review, and where any writes landed."""
@@ -23342,6 +23564,8 @@ def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str
         notes.append(f"Task-state note: {unmet}")
     if trajectory is not None and (smoke := trajectory.smoke_review()):
         notes.append(f"Smoke test: {smoke}")
+    if gate_note := _render_gate_note(trajectory):
+        notes.append(gate_note)
     if trajectory is not None and (backend_line := trajectory.backend_check_line()):
         notes.append(backend_line)
     if trajectory is not None and (backend := trajectory.backend_note()):
@@ -23358,6 +23582,8 @@ def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str
     if trajectory is not None and trajectory.check_failing():
         which = trajectory.failing_check_note(display_filter=_mask_system_content)
         notes.append(f"{CHECKS_FAILED_NOTE} {which}" if which else CHECKS_FAILED_NOTE)
+    if integrity_note := _exit_integrity_note(trajectory):
+        notes.append(integrity_note)
     if mirror_note:
         notes.append(mirror_note)
     location_note = (_workspace_note(trajectory, probe_backend=False) if read_only else _workspace_note(trajectory))
@@ -24449,7 +24675,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                     and completion_checks.asks_for_work(request_text)):
                     # Mid-task an empty reply is a stall, not a finish: ask to carry on. So is one before any tool has
                     # run on a request for work: "do not call any tools" there ends the run with nothing done.
-                    messages.append(_harness_turn(completion_checks.EMPTY_REPLY_ASK))
+                    messages.append(_harness_turn(_empty_reply_text(trajectory, empty_retries)))
                 else:
                     messages.append(_harness_turn("You did not provide an answer. Reply now with your final answer in "
                         "plain text. Do not think out loud and do not call any tools."))
@@ -24917,6 +25143,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                     trajectory.settle_check_app(result, path=check_app_path)
                 if isinstance(result, str) and not result.startswith(_IMAGE_MARKER_PREFIX):
                     result += _write_check_note(name, args, mutated, trajectory)
+                    result += _auto_render_note(name, args, mutated, trajectory)
                     result += _shrink_note(name, args, mutated, size_before)
                     result += _repeat_failure_note(trajectory)
                 if on_trajectory_state:
