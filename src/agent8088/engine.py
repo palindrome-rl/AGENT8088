@@ -22860,6 +22860,99 @@ def _write_check_note(name: str, args: dict, mutated: bool, trajectory) -> str:
     return f"\n[check: {target.name}: {problem}. Fix it before going on.]" if problem else ""
 
 
+# After a write to a page (or the script or stylesheet it loads) lands, the harness renders the page itself and adds the measurable findings to
+# the tool result in one line: a page error, a blank picture, a page that scrolls, text cut off by its box or outside the window, text hard
+# to read, empty bordered boxes. Quiet when there is nothing to say. At most auto_render_max renders per run, one per auto_render_every_edits
+# changes, never while the write check still reports a problem with the page. Reporting only. Off by default.
+AUTO_RENDER_CHECKS = str(APP_CONFIG.get("auto_render_checks", "0")).strip().lower() in ("1", "true", "yes", "on")
+AUTO_RENDER_MAX = max(1, _config_int("auto_render_max", 6))
+AUTO_RENDER_EVERY = max(1, _config_int("auto_render_every_edits", 2))
+
+_AUTO_RENDER_SUFFIXES = frozenset((".html", ".htm", ".js", ".mjs", ".css"))
+
+
+def _page_for_write(target: Path, trajectory) -> Path | None:
+    """The page a write belongs to: the page itself, or the newest page this run wrote in the same folder tree."""
+    if target.suffix.lower() in render_check.PAGE_SUFFIXES:
+        return target
+    for path in reversed(trajectory.landed_paths()):
+        page = Path(str(path))
+        if page.suffix.lower() in render_check.PAGE_SUFFIXES and page.is_file() and (
+                page.parent == target.parent or page.parent in target.parents):
+            return page
+    return None
+
+
+def _page_content_key(page: Path) -> str:
+    """Changes when the page or a local script or stylesheet it loads changes."""
+    parts = []
+    try:
+        text = page.read_text(encoding="utf-8-sig", errors="replace")
+        parts.append(f"{page.name}:{len(text)}:{hash(text)}")
+        for ref in re.findall(r"""(?:src|href)\s*=\s*["']([^"'#?]+)""", text, re.IGNORECASE):
+            if re.match(r"^(?:[a-z][a-z0-9+.-]*:|//)", ref, re.IGNORECASE):
+                continue
+            local = page.parent / ref
+            if local.is_file() and local.suffix.lower() in (".js", ".mjs", ".css"):
+                body = local.read_text(encoding="utf-8-sig", errors="replace")
+                parts.append(f"{ref}:{len(body)}:{hash(body)}")
+    except OSError:
+        return ""
+    return "|".join(parts)
+
+
+def _auto_render_note(name: str, args: dict, mutated: bool, trajectory) -> str:
+    """After a page (or its script or stylesheet) was written: the page rendered by the harness, and what is measurably wrong, in one line.
+
+    "" when switched off, when the write was not a page file, while the write check still reports the page, when too little changed
+    since the last render, when the budget is spent or no browser is installed, and when the page looks fine."""
+    if (not AUTO_RENDER_CHECKS or trajectory is None or name not in _WRITE_CHECK_TOOLS or not mutated
+            or str(args.get("mode") or "").lower() == "append"):
+        return ""
+    filename = str(args.get("filename") or "")
+    if not filename:
+        return ""
+    try:
+        target = resolve_write_path(filename).resolve()
+    except (OSError, ValueError, RuntimeError):
+        return ""
+    if target.suffix.lower() not in _AUTO_RENDER_SUFFIXES or not target.is_file():
+        return ""
+    page = _page_for_write(target, trajectory)
+    if page is None:
+        return ""
+    state = trajectory.data.setdefault("auto_render", {"n": 0, "last_mut": -999, "key": "", "off": False})
+    mutations = trajectory.mutation_count()
+    if state["off"] or state["n"] >= AUTO_RENDER_MAX:
+        return ""
+    if state["n"] and mutations - state["last_mut"] < AUTO_RENDER_EVERY:
+        return ""
+    _recheck_write_problems(trajectory)
+    if any(Path(str(p)).name == page.name for p in trajectory.write_problems()):
+        return ""
+    key = _page_content_key(page)
+    if not key or key == state["key"]:
+        return ""
+    state.update(n=state["n"] + 1, last_mut=mutations, key=key)
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="a8088_render_") as folder:
+        png = Path(folder) / "page.png"
+        render = render_check.render_file(page, png, width=SCREENSHOT_WIDTH, height=SCREENSHOT_HEIGHT,
+                                          wait_ms=min(800, SCREENSHOT_MAX_WAIT_MS), full_page=False,
+                                          timeout=min(SCREENSHOT_TIMEOUT, 20), deny=_smoke_path_denied,
+                                          extra_probe=True)
+        if render.status != "ok":
+            state["off"] = True      # no browser, or it would not run here: do not try again this run
+            return ""
+        try:
+            findings = render_check.auto_findings(render, render_check.ink_share(png))
+        except (OSError, ValueError):
+            return ""
+    if not findings:
+        return ""
+    return f"\n[render: {page.name}: {findings}. Fix what is wrong before going on, or say why it is as intended.]"
+
+
 def _recheck_write_problems(trajectory) -> None:
     """Check again every file with a recorded problem, so a problem fixed since (by any tool) no longer counts."""
     if trajectory is not None and trajectory.write_problems():
@@ -24966,6 +25059,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                     trajectory.settle_check_app(result, path=check_app_path)
                 if isinstance(result, str) and not result.startswith(_IMAGE_MARKER_PREFIX):
                     result += _write_check_note(name, args, mutated, trajectory)
+                    result += _auto_render_note(name, args, mutated, trajectory)
                     result += _shrink_note(name, args, mutated, size_before)
                     result += _repeat_failure_note(trajectory)
                 if on_trajectory_state:
