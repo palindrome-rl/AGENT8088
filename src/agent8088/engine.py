@@ -17588,6 +17588,10 @@ def _escape_invalid_backslashes(raw: str) -> str:
     return "".join(out)
 
 
+# Tool arguments that a strict JSON parse rejects but that are clearly one call (a bare key, single quotes, the ARGS marker in front,
+# a sentence after the closing brace) are repaired, never guessed: a reply cut off mid-value still fails as before. Off by default.
+LENIENT_TOOL_ARGS = str(APP_CONFIG.get("lenient_tool_args", "0")).strip().lower() in ("1", "true", "yes", "on")
+
 def _loads_tool_args(raw: str):
     """json.loads for model-emitted arguments, tolerant of unescaped newlines.
 
@@ -17597,7 +17601,15 @@ def _loads_tool_args(raw: str):
     try:
         parsed = json.loads(raw)
     except ValueError:
-        parsed = json.loads(_escape_control_chars_in_strings(_escape_invalid_backslashes(raw)))
+        try:
+            parsed = json.loads(_escape_control_chars_in_strings(_escape_invalid_backslashes(raw)))
+        except ValueError:
+            from agent8088 import lenient_args
+            recovered = lenient_args.recover(raw) if LENIENT_TOOL_ARGS else None
+            if recovered is None:
+                raise
+            _log.info("tool arguments repaired (%d characters)", len(raw))
+            parsed = recovered
     return _unwrap_args_envelope(parsed)
 
 
