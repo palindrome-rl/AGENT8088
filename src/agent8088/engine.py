@@ -23778,6 +23778,15 @@ def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str
         # The one level that goes above the reply: something is wrong, and a reader must see it first.
         return f"NOT VERIFIED: {why}. Details are in the notes at the end.\n\n" + answer
     return answer
+# Looking up the tools again and again is not work. In small-model tests a run spent its early requests on
+# describe_capabilities and describe_tool (with different arguments, so the repeat cache did not catch it) and then
+# answered in prose. After DISCOVERY_CALL_LIMIT such calls in a row with no working tool between them, the next one is
+# answered with a short pointer instead of the catalogue. 0 turns it off.
+_DISCOVERY_TOOLS = frozenset({"describe_capabilities", "describe_tool"})
+DISCOVERY_CALL_LIMIT = max(0, _config_int("discovery_call_limit", 3))
+_DISCOVERY_LIMIT_NOTE = ("Not looked up again: you already have the tool list and the tool descriptions, and looking "
+                         "them up again does not move the work. Call the tool that does the next step now (for "
+                         "example write_file, edit_file, read_text or execute_shell), or give your answer.")
 _REPEAT_OBSERVATIONS = frozenset({
     "cli_anything_status", "cli_anything_list", "cli_anything_search",
     "cli_anything_info", "cli_anything_skill",
@@ -23986,6 +23995,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
     post_check_told = False   # POST_CHECK_CAP_NUDGE sent; the next text reply is final
     post_check_held = 0       # quiet turns that brought new evidence and were not counted against the allowance
     rewrite_counts: dict = {}  # path -> whole-file overwrites this run
+    discovery_streak = 0  # describe_capabilities/describe_tool calls in a row with no working tool between them
     edit_check = _new_edit_check_reminder()
     state_notes = _TaskStateNotes()   # used only when task_state_delivery=history
     last_text_answer = ""     # the reply a finishing nudge sent back, for the backstop
@@ -25202,6 +25212,22 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                     turn_tools.append({"name": name, "arguments": args, "result": "(cached/repeat)", "cached": True})
                 round_repeated = True
                 continue
+
+            if name in _DISCOVERY_TOOLS and "__parse_error__" not in args:
+                discovery_streak += 1
+                if DISCOVERY_CALL_LIMIT and discovery_streak > DISCOVERY_CALL_LIMIT:
+                    result = _DISCOVERY_LIMIT_NOTE
+                    tool_outputs.append(result)
+                    if on_result:
+                        on_result(name, result)
+                    if turn_tools is not None:
+                        turn_tools.append({"name": name, "arguments": args, "result": result, "blocked": True})
+                    messages.append({"role": "user", "content": f"{_TOOL_RESULT_PREFIX}{name}):\n{result}"})
+                    if trace is not None:
+                        trace.append({"turn": turn, "type": "discovery_limit", "streak": discovery_streak})
+                    continue
+            else:
+                discovery_streak = 0
 
             rewrite_note = ""
             if (name == "write_file" and MAX_FILE_REWRITES and "__parse_error__" not in args
