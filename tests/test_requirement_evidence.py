@@ -147,3 +147,23 @@ def test_with_the_check_off_the_reply_is_accepted(eng, monkeypatch, tmp_path):
 
     answer, sent = _run(eng, monkeypatch, script)
     assert not any("do not show up" in s for s in sent)
+
+
+@pytest.mark.parametrize("cap,expected", [(2, 2), (0, None)])
+def test_the_same_parts_are_asked_about_at_most_cap_times(eng, monkeypatch, tmp_path, cap, expected):
+    monkeypatch.setattr(eng, "SUBGOAL_REMINDER_CAP", cap)
+    target = tmp_path / "list_tool.py"
+
+    def script(i):
+        if i == 0:
+            return _write(target, "items = []\ndef add_item(x): items.append(x)\ndef remove_item(x): items.remove(x)\n")
+        if i % 2 == 1:       # the model changes a file between replies, as the real runs did
+            return _write(target, f"# tweak {i}\n", mode="append")
+        return f"All done ({i}): adding, removing and export are implemented, as asked."
+
+    answer, sent = _run(eng, monkeypatch, script)
+    asked = sum("do not show up in anything you wrote" in s for s in sent)
+    if expected is None:
+        assert asked > 2          # without a cap it keeps asking while the budget lasts
+    else:
+        assert asked == expected
