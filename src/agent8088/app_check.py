@@ -1170,6 +1170,25 @@ def _missing_installed_module(output: str, path: Path) -> str:
     return name
 
 
+# What the harness or the sandbox returns when a command never ran: its own "Error: ..." text (a sandbox that cannot
+# start, a workspace it cannot copy or reach, a path the operating system refused) or a sandbox-unavailable notice.
+# A script's own error output ends with the "Command exited with status N" line the shell adds, so it never matches.
+_NOT_STARTED = re.compile(
+    r"^(?:Error:|(?:WSL|Docker|Native|OS) sandbox(?: is)? (?:unavailable|not available|could not)|"
+    r"No (?:usable )?sandbox|Sandbox (?:required|unavailable))", re.IGNORECASE)
+
+
+def _never_started(output: str) -> str:
+    """Why the command never started, from the harness's own wording, or ""."""
+    text = (output or "").strip()
+    if not text or _EXIT_NONZERO.search(text):
+        return ""
+    first = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    if not _NOT_STARTED.match(first):
+        return ""
+    return first.removeprefix("Error:").strip()[:140] or "no output"
+
+
 def _run_briefly(path: Path, run: Callable[[str, int], str],
                  unavailable: list[str] | None = None,
                  captured: list[str] | None = None,
@@ -1189,8 +1208,23 @@ def _run_briefly(path: Path, run: Callable[[str, int], str],
     (a syntax, import, name or type error) is a crash either way.
     """
     program = "python" if path.suffix.lower() in PYTHON_SUFFIXES else "node"
-    output = str(run(f"{program} {shlex.quote(path.name)} --help", 10) or "")
+    try:
+        output = str(run(f"{program} {shlex.quote(path.name)} --help", 10) or "")
+    except (OSError, ValueError) as exc:
+        output = f"Error: {exc}"
     if "timed out" in output.lower():
+        return []
+    reason = _never_started(output)
+    if reason:
+        # The harness or the sandbox failed before the script ran, so nothing about the script was learned. Counting
+        # it as "starts without crashing" once turned a sandbox error into a pass and a PARTLY VERIFIED verdict.
+        note = f"the check could not start the script ({reason}); whether it works was not verified"
+        if captured is not None:
+            captured.append(clip_output(output))
+        if soft is not None:
+            soft.append(note)
+        elif unavailable is not None:
+            unavailable.append(note)
         return []
     if program == "node" and _BROWSER_GLOBAL.search(output):
         if unavailable is not None:
@@ -1509,6 +1543,17 @@ def package_member(path: Path, source: str) -> str:
     return ""
 
 
+_GUI_IMPORT = re.compile(
+    r"^\s*(?:import|from)\s+(tkinter|Tkinter|turtle|pygame|PyQt5|PyQt6|PySide2|PySide6|wx|kivy|pyglet|arcade)\b",
+    re.MULTILINE)
+
+
+def gui_toolkit(source: str) -> str:
+    """The window toolkit a Python script imports at top level, or "". Such a script needs a display to start."""
+    match = _GUI_IMPORT.search(source or "")
+    return match.group(1) if match else ""
+
+
 def check_script(path: Path, run: Callable[[str, int], str] | None = None) -> Report:
     path = Path(path)
     if not path.is_file():
@@ -1532,6 +1577,13 @@ def check_script(path: Path, run: Callable[[str, int], str] | None = None) -> Re
                 # A server is verified by booting it, not by asking it for
                 # --help: the boot probe answers the question --help never could.
                 return _boot_report(path, "python", port, run)
+            toolkit = gui_toolkit(source)
+            if toolkit:
+                # The sandbox has no display: a window program either cannot import its toolkit there or waits for
+                # the short clock, and neither says whether it works. A timed-out start used to read as a pass.
+                return Report("script", str(path), UNAVAILABLE, ask=True,
+                              note=f"compiles; it opens a window ({toolkit}) and the sandbox has no display, so its "
+                                   "startup was not verified. Test its logic without a window, or say it was not run")
             captured: list[str] = []
             soft: list[str] = []
             crash = _run_briefly(path, run, captured=captured, soft=soft)

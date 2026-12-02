@@ -1064,6 +1064,16 @@ def _file_key(path: str) -> str:
     return key.lower() if os.name == "nt" or (len(key) > 1 and key[1] == ":") else key
 
 
+def _check_covers(checked: str, path: str) -> bool:
+    """Whether a check of `checked` (a page, a script, or the folder a page sits in) is a check of the file `path`.
+
+    check_app can be pointed at a folder; the page inside is then what it loaded, so a later pass on that page settles it."""
+    first, second = _file_key(checked), _file_key(path)
+    if first == second:
+        return True
+    return not PurePath(first).suffix and second.startswith(first.rstrip("/") + "/")
+
+
 def _blank(goal: str = "", workspace: str = "") -> dict:
     return {
         "version": VERSION,
@@ -1619,6 +1629,23 @@ class TrajectoryState:
         passing check after the change settles it again."""
         return [s["name"][len(SUBGOAL_PREFIX):] for s in self.subgoals() if s.get("status") not in ("done", "recheck")]
 
+    def next_item_line(self) -> str:
+        """One line naming the part of a multi-part request to work on next, or "".
+
+        The checklist lists every part, and small models in our tests still spread their turns across all of them or
+        stopped after the first. Naming one part keeps the focus that splitting the request into steps would give, at
+        the cost of one short line. The first part not yet addressed comes first; then a part waiting for a recheck."""
+        steps = self.subgoals()
+        if len(steps) < 2:
+            return ""
+        names = [str(step.get("name", ""))[len(SUBGOAL_PREFIX):] for step in steps]
+        for wanted in (lambda status: status not in ("done", "recheck"), lambda status: status == "recheck"):
+            for number, step in enumerate(steps, 1):
+                if wanted(step.get("status")):
+                    verb = "recheck " if step.get("status") == "recheck" else ""
+                    return f"Next: {verb}part {number} of {len(steps)}, {names[number - 1][:120]}."
+        return ""
+
     def recheck_subgoals(self) -> list[str]:
         """Parts that were settled by a run of the work before it changed again."""
         return [s["name"][len(SUBGOAL_PREFIX):] for s in self.subgoals() if s.get("status") == "recheck"]
@@ -1821,7 +1848,7 @@ class TrajectoryState:
             failure = str(self.data.get("failing_check") or "")
             match = re.match(r"^check_app -> (.+?): smoke test FAILED\b", failure)
             failed_path = self.data.get("failing_check_app_path") or (match.group(1) if match else "")
-            same = (_file_key(failed_path) == _file_key(path)
+            same = (_check_covers(failed_path, path)
                     or (failed_path == PurePath(path).name))
             if self.data.get("check_failing") and failed_path and same:
                 self.data["check_failing"] = False
@@ -2104,7 +2131,7 @@ class TrajectoryState:
         text = str(result or "")
         passed = re.match(r"^\s*(.+?): smoke test passed\b", text)
         if (self.data.get("check_failing") and failed_path and "smoke test FAILED" not in text
-                and passed and _file_key(path or passed.group(1)) == _file_key(failed_path)):
+                and passed and _check_covers(failed_path, path or passed.group(1))):
             self.data["check_failing"] = False
             self.data["failing_check"] = ""
             self.data["failing_check_app_path"] = ""
@@ -2360,6 +2387,9 @@ class TrajectoryState:
             if self.data.get("workspace"):
                 lines.append("Workspace: use relative paths from the project workspace; shell tools are isolated.")
         lines.extend(self._ledger_lines())
+        focus = self.next_item_line()
+        if focus:
+            lines.append(focus)
         unresolved = self.unresolved_tools()
         if unresolved:
             lines.append("Unresolved tool work: " + ", ".join(unresolved) + ".")

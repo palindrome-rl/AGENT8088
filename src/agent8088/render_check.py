@@ -52,6 +52,7 @@ class Render:
     blocked: list = field(default_factory=list)
     animating: bool = False
     layout: dict = field(default_factory=dict)
+    input_change: float | None = None    # share of the picture that changed after a click and a few key presses
 
 
 # --- well-formedness -----------------------------------------------------------------------------------
@@ -198,6 +199,81 @@ def layout_note(layout) -> str:
     return "; ".join(parts)
 
 
+# A second probe, run only when asked for (the automatic render after a write): text that is cut off by its own box, text that sits
+# outside the window's left or right edge, and bordered boxes with nothing in them. Facts about the page's own elements; nothing about taste.
+ISSUE_PROBE = r"""() => {
+  const vw = window.innerWidth;
+  const out = {clipped: [], clippedCount: 0, outside: [], outsideCount: 0, empty: 0, textItems: 0};
+  const els = document.body ? document.body.querySelectorAll('*') : [];
+  const skip = /^(SCRIPT|STYLE|NOSCRIPT|CANVAS|IMG|SVG|VIDEO|INPUT|BUTTON|IFRAME|SELECT|TEXTAREA|OPTION|BR|HR)$/i;
+  const ownText = el => Array.from(el.childNodes).some(n => n.nodeType === 3 && (n.nodeValue || '').trim().length > 1);
+  const scroller = el => { for (let e = el.parentElement; e && e !== document.body; e = e.parentElement) {
+                             const o = getComputedStyle(e); if (/(auto|scroll)/.test(o.overflowX + o.overflowY)) return true; } return false; };
+  let seen = 0;
+  for (const el of els) {
+    if (++seen > 800) break;
+    if (skip.test(el.tagName)) continue;
+    const s = getComputedStyle(el), r = el.getBoundingClientRect();
+    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0 || r.width < 1 || r.height < 1) continue;
+    if (ownText(el)) {
+      out.textItems++;
+      const t = el.textContent.trim().slice(0, 24);
+      const cutX = /(hidden|clip)/.test(s.overflowX) && el.scrollWidth > el.clientWidth + 2 && el.clientWidth > 0 && s.textOverflow !== 'ellipsis';
+      const cutY = /(hidden|clip)/.test(s.overflowY) && el.scrollHeight > el.clientHeight + 2 && el.clientHeight > 0;
+      if (cutX || cutY) { out.clippedCount++; if (out.clipped.length < 3) out.clipped.push(t); }
+      else if (!scroller(el) && (r.right > vw + 2 || r.left < -2) && r.width < vw * 2) { out.outsideCount++; if (out.outside.length < 3) out.outside.push(t); }
+    } else if (el.children.length === 0 && r.width >= 60 && r.height >= 30) {
+      if (parseFloat(s.borderTopWidth) > 0 && s.borderTopStyle !== 'none' && !el.textContent.trim()) out.empty++;
+    }
+  }
+  return out;
+}"""
+
+
+def issues_note(layout) -> str:
+    """The second probe's findings as one short sentence, or ""."""
+    issues = (layout or {}).get("issues") if isinstance(layout, dict) else None
+    if not isinstance(issues, dict):
+        return ""
+    parts = []
+    count = int(issues.get("clippedCount") or 0)
+    if count:
+        sample = ", ".join(f'"{s}"' for s in (issues.get("clipped") or [])[:2])
+        parts.append(f"{count} text item{'s' if count != 1 else ''} cut off by {'its' if count == 1 else 'their'} own box ({sample})")
+    count = int(issues.get("outsideCount") or 0)
+    if count:
+        sample = ", ".join(f'"{s}"' for s in (issues.get("outside") or [])[:2])
+        parts.append(f"{count} text item{'s' if count != 1 else ''} partly outside the window's edge ({sample})")
+    count = int(issues.get("empty") or 0)
+    if count:
+        parts.append(f"{count} bordered box{'es' if count != 1 else ''} with nothing in {'them' if count != 1 else 'it'}")
+    return "; ".join(parts)
+
+
+INPUT_CHANGE_SHARE = 0.0005    # a picture that changes less than this share after a click and key presses did not react
+BLANK_INK_SHARE = 0.003      # a render with less than this share of non-background pixels counts as blank
+
+
+def auto_findings(render, ink: float) -> str:
+    """Everything deterministic that is worth saying after a page was written, as one line; "" when the page looks fine.
+
+    A blank picture is only reported for a page that is not moving and shows no text of its own, so a page of plain text on one colour is not called blank."""
+    parts = []
+    errors = [e for e in (render.page_errors or []) if e]
+    if errors:
+        parts.append("page error: " + errors[0][:160] + (f" (+{len(errors) - 1} more)" if len(errors) > 1 else ""))
+    issues = (render.layout or {}).get("issues") or {}
+    if ink < BLANK_INK_SHARE and not render.animating and not int(issues.get("textItems") or 0):
+        parts.append("the picture is blank (nothing is drawn on the page)")
+    change = getattr(render, "input_change", None)
+    if change is not None and change < INPUT_CHANGE_SHARE and not render.animating:
+        parts.append("a click in the middle and the Space, Enter and right-arrow keys changed nothing on the page")
+    for note in (layout_note(render.layout), issues_note(render.layout)):
+        if note:
+            parts.append(note)
+    return "; ".join(parts)
+
+
 # --- the browser ---------------------------------------------------------------------------------------
 
 def _wrapper_html(relative: str) -> str:
@@ -208,7 +284,8 @@ def _wrapper_html(relative: str) -> str:
 
 
 def _worker(root: Path, relative: str, as_image: bool, out_png: Path, width: int, height: int,
-            wait_ms: int, full_page: bool, timeout: float, deny, out: dict, executable) -> None:
+            wait_ms: int, full_page: bool, timeout: float, deny, out: dict, executable,
+            extra: bool = False, input_probe: bool = False) -> None:
     from playwright.sync_api import sync_playwright
 
     page_errors, console_errors, blocked = [], [], []
@@ -265,6 +342,28 @@ def _worker(root: Path, relative: str, as_image: bool, out_png: Path, width: int
                         out["layout"] = tab.evaluate(LAYOUT_PROBE)
                     except Exception:  # noqa: BLE001 -- notes are optional; a page that blocks the probe just has none
                         out["layout"] = {}
+                    if extra and out.get("layout") is not None:
+                        try:
+                            out["layout"]["issues"] = tab.evaluate(ISSUE_PROBE)
+                        except Exception:  # noqa: BLE001 -- optional, like the first probe
+                            pass
+                if input_probe and not as_image and not out.get("animating"):
+                    # A click in the middle and a few common keys, then the same picture again: a page that shows no sign of
+                    # having heard any of them. A fact about the picture, not a judgement; the caller words it softly.
+                    try:
+                        before = out_png.with_name(out_png.stem + ".before.png")
+                        after = out_png.with_name(out_png.stem + ".after.png")
+                        tab.screenshot(path=str(before), full_page=False)
+                        tab.mouse.click(width // 2, height // 2)
+                        for key in ("Space", "Enter", "ArrowRight"):
+                            tab.keyboard.press(key)
+                        tab.wait_for_timeout(400)
+                        tab.screenshot(path=str(after), full_page=False)
+                        out["input_change"] = diff_share(before, after)
+                        before.unlink(missing_ok=True)
+                        after.unlink(missing_ok=True)
+                    except Exception:  # noqa: BLE001 -- optional
+                        pass
             finally:
                 browser.close()
     except Exception as exc:  # noqa: BLE001 -- reported as an unavailable render
@@ -279,7 +378,8 @@ def _worker(root: Path, relative: str, as_image: bool, out_png: Path, width: int
 
 
 def render_file(path: Path, out_png: Path, *, width: int, height: int, wait_ms: int, full_page: bool,
-                timeout: float, deny: Callable[[str], bool] | None = None) -> Render:
+                timeout: float, deny: Callable[[str], bool] | None = None, extra_probe: bool = False,
+                input_probe: bool = False) -> Render:
     """Render `path` to `out_png`. Never raises: an environment problem is an "unavailable" Render."""
     path = Path(path)
     suffix = path.suffix.lower()
@@ -295,7 +395,7 @@ def render_file(path: Path, out_png: Path, *, width: int, height: int, wait_ms: 
     out: dict = {}
     worker = threading.Thread(target=_worker, daemon=True, args=(
         root, relative, suffix in IMAGE_SUFFIXES, out_png, width, height, wait_ms, full_page, timeout, deny,
-        out, executable))
+        out, executable, extra_probe, input_probe))
     started = time.time()
     worker.start()
     worker.join(timeout + 15)
@@ -307,4 +407,5 @@ def render_file(path: Path, out_png: Path, *, width: int, height: int, wait_ms: 
                       page_errors=out.get("page_errors", []), console_errors=out.get("console_errors", []),
                       blocked=out.get("blocked", []))
     return Render("ok", png=out_png, page_errors=out["page_errors"], console_errors=out["console_errors"],
-                  blocked=out["blocked"], animating=bool(out.get("animating")), layout=out.get("layout") or {})
+                  blocked=out["blocked"], animating=bool(out.get("animating")), layout=out.get("layout") or {},
+                  input_change=out.get("input_change"))

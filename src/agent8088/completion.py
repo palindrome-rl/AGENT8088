@@ -1484,18 +1484,35 @@ _NEXT_TOOL = {
     "look": "screenshot_page", "subgoals": "write_file or edit_file", "unfinished": "write_file or edit_file",
     "failing_check": "edit_file", "hands_back": "execute_shell", "grounding": "web_search",
     "write_problem": "write_file or edit_file",
+    "render": "edit_file",
 }
 
 
-def escalated_text(nudge: "Nudge") -> str:
+def _short_item(item: str, limit: int = 150) -> str:
+    """The open item on one short line: a long request sentence pasted whole is not something a model acts on."""
+    item = re.sub(r"\s+", " ", item or "").strip()
+    if len(item) <= limit:
+        return item
+    cut = item[:limit].rsplit(" ", 1)[0].rstrip(" ,;:")
+    return cut + " ..."
+
+
+def escalated_text(nudge: "Nudge", repeats: int = 1, concise: bool = False) -> str:
     """A repeated completion check, said specifically.
 
     Small models in our tests answered the same generic reminder five times in a row with a short promise and no
-    tool call. The second time a check fires with no tool run in between, it names the open item and the tool."""
+    tool call. The second time a check fires with no tool run in between, it names the open item and the tool.
+    With `concise`, the item is shortened to one line, and from the third repeat on the model is also given a way out
+    (say what is stopping it and finish) instead of the same demand again."""
     item = (nudge.unmet or "").strip() or "the item in the previous reminder"
     tool = _NEXT_TOOL.get(nudge.kind, "the tool for the next step")
-    return (f"This is the same reminder as before, and your last reply called no tool, so nothing changed. "
+    if concise:
+        item = _short_item(item)
+    text = (f"This is the same reminder as before, and your last reply called no tool, so nothing changed. "
             f"Still open: {item}. Call {tool} now. A reply that only says what you will do does not do it.")
+    if concise and repeats >= 2:
+        text += (" If you cannot do this, say in one sentence exactly what is stopping you, and give your final answer.")
+    return text
 
 
 def continue_text(problem: str, ask: str) -> str:
@@ -1503,11 +1520,74 @@ def continue_text(problem: str, ask: str) -> str:
     return f"{problem} {ask}".strip()
 
 
+# A small model told to fix one line or add one part often answers by rewriting the whole file: 6-11 KB written again, and every
+# rewrite is a new chance to break something that worked. The fix and add reminders say to change only the part that needs it.
+# The engine sets this from the edit_steering setting.
+EDIT_STEERING = True
+
+
+def steer_fix() -> str:
+    """Appended to a reminder that asks for a fix: change the wrong lines, do not rewrite a long file."""
+    if not EDIT_STEERING:
+        return ""
+    return (" Change only the lines that are wrong with edit_file (read the file first for the exact text); "
+            "do not rewrite a long file.")
+
+
+def steer_add() -> str:
+    """Appended to a reminder that asks for a missing part: add it to the file there already is."""
+    if not EDIT_STEERING:
+        return ""
+    return (' Add each part to the existing file with edit_file or write_file mode="append"; '
+            "do not rewrite a long file.")
+
+
 UNFINISHED_ASK = (
     "Continue the task now and do not stop until the result works or you are blocked. "
     "If you are blocked, say exactly what is missing.")
 EMPTY_REPLY_ASK = ("Your last reply was empty. Continue the task: call the next tool, or reply "
                    "in plain text if you are finished.")
+_NOT_THERE_RE = re.compile(r"points at local files that are not there:\s*([^;()]+)", re.IGNORECASE)
+
+
+def missing_file_hint(problems: dict) -> str:
+    """The first local file a recorded write problem says is missing ("game.js"), or "". Names the next small step."""
+    for message in (problems or {}).values():
+        found = _NOT_THERE_RE.search(str(message))
+        if found:
+            name = found.group(1).split(",")[0].strip().rstrip(".")
+            if name:
+                return name
+    return ""
+
+
+def empty_reply_ask(attempt: int, hint: str = "") -> str:
+    """The reminder after an empty reply, by how many came in a row.
+
+    The first is the usual one. The same text sent again got the same empty reply (a model that spends its output on
+    reasoning does so again), so each later one asks for less: one small call that names the next step, then a way out
+    that is not another empty reply."""
+    if attempt <= 1:
+        return EMPTY_REPLY_ASK
+    step = f" The next step is to write {hint}." if hint else ""
+    if attempt == 2:
+        return (f"Your last two replies were empty.{step} Make exactly one tool call now and keep it small (under about "
+                "40 lines of content). Do not think out loud first.")
+    return (f"Your last {attempt} replies were empty.{step} Either make one very small tool call (under about 20 lines), or, "
+            "if you cannot go on, say in one plain sentence what is stopping you and finish.")
+
+
+def lost_reply_note(tokens: int) -> str:
+    """Added to the reminder after an empty reply that the server nevertheless counted as thousands of generated tokens.
+
+    A reply like that was lost on the way: some servers drop a tool call they cannot read (a long file written in one
+    piece, with a raw newline or a bad escape in its text) and hand back nothing. Asking again for the same call gets the
+    same loss, so the reminder says what probably happened and to send it in smaller parts."""
+    return (f" The server counted about {tokens} tokens in that reply but delivered almost none of it, which usually means "
+            "a tool call it could not read, often a long file written in one piece. Send it again in smaller parts: the first "
+            'part (about 3-4 KB) with write_file, then each further part with mode="append".')
+
+
 VERIFY_ASK = ("Continue, and also run what you changed: inspect or test the changed result with one "
               "suitable command, fix anything that fails, then reply. If it cannot be run here, say so plainly.")
 
@@ -1666,7 +1746,7 @@ def write_problems_nudge(problems: dict) -> Nudge:
     return Nudge("write_problem", continue_text(
         f"Files you wrote are still broken: {listed}.",
         "Continue: fix each one (write the missing file, or fix the line named with edit_file), then check the "
-        "result again. If one cannot be fixed, say so plainly."),
+        "result again. If one cannot be fixed, say so plainly." + steer_fix()),
         unmet=f"written files still broken: {listed}")
 
 
@@ -1684,11 +1764,11 @@ def subgoals_nudge(items: list[str], evidence: bool = False) -> Nudge:
         return Nudge("subgoals", continue_text(
             f"These parts of the request do not show up in anything you wrote: {listed}.",
             "Continue with those parts, or point to the file and function that already does each one. "
-            "If a part cannot be done, say so in your reply."),
+            "If a part cannot be done, say so in your reply." + steer_add()),
             unmet="parts of the request not found in the delivered files: " + "; ".join(items[:6]))
     return Nudge("subgoals", continue_text(
         f"Some parts of the request have not been addressed yet: {listed}.",
-        "Continue with those parts. When a part is done, or cannot be done, say so in your reply."),
+        "Continue with those parts. When a part is done, or cannot be done, say so in your reply." + steer_add()),
         unmet="parts of the request not addressed: " + "; ".join(items[:6]))
 
 
@@ -1709,7 +1789,7 @@ def failing_check_nudge(detail: str, reply: str = "") -> Nudge:
     return Nudge("failing_check", continue_text(
         f"{lead}{detail}.",
         "Fix the cause and run the check again. If it cannot be fixed, say plainly in your reply that it still "
-        "fails and why, instead of reporting the work as done."),
+        "fails and why, instead of reporting the work as done." + steer_fix()),
         unmet="the latest check failed: " + detail[:120])
 
 

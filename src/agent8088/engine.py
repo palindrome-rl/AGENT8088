@@ -616,6 +616,12 @@ CHARS_PER_TOKEN = max(1.0, _config_float("chars_per_token", 4.0))
 # stays reachable through read_content). 3,000 by default; raise it to match
 # the output window another tool expects.
 TOOL_RESULT_MAX_CHARS = max(500, _config_int("tool_result_max_chars", 3000))
+# With no tool_result_max_chars set, a model with a window above 32K tokens sees more of each result: about one tenth of
+# the window in characters, at most TOOL_RESULT_VIEW_MAX_CHARS. A small model that sees only the first 3,000 characters
+# of a 20 KB file rarely pages through the rest; it edits blind or rewrites the whole file. 32K and below keep 3,000.
+TOOL_RESULT_VIEW_MAX_CHARS = 12_000
+_TOOL_RESULT_CHARS_SET = str(APP_CONFIG.get("tool_result_max_chars", "")).strip() != ""
+_result_view_window = 0  # the context window of the running turn, in tokens; 0 outside a run
 # Not clamped to CONTEXT_WINDOW here -- that constant is only the *global*
 # fallback context, not the active model's real one. _active_model_token_limits
 # already does min(completion, context) against each call's actual resolved
@@ -725,10 +731,12 @@ if COMPLETION_SMOKE_TEST not in ("off", "report", "enforce"):
 # caches prompts can only reuse a request that starts with the whole previous request, so it then re-reads the entire
 # conversation every turn. `history` says it once, when it changes, at the end of the newest tool result (and again every
 # task_state_refresh_turns turns while something is still open), so earlier messages and the system prompt never change.
-# At most task_state_max_notes notes per run. The one-shot nudges and the completion checks are not affected.
-TASK_STATE_DELIVERY = str(APP_CONFIG.get("task_state_delivery", "system")).strip().lower()
+# `history` is the default: a long run on a local server spends most of its time re-reading the prompt otherwise. Past
+# task_state_max_notes notes, a full note is still added whenever none is left in the conversation. The one-shot nudges
+# and the completion checks are not affected.
+TASK_STATE_DELIVERY = str(APP_CONFIG.get("task_state_delivery", "history")).strip().lower()
 if TASK_STATE_DELIVERY not in ("system", "history"):
-    TASK_STATE_DELIVERY = "system"
+    TASK_STATE_DELIVERY = "history"
 TASK_STATE_REFRESH_TURNS = max(1, _config_int("task_state_refresh_turns", 5))
 TASK_STATE_MAX_NOTES = max(1, _config_int("task_state_max_notes", 40))
 COMPLETION_SMOKE_TIMEOUT = max(5, _config_int("completion_smoke_timeout_seconds", 20))
@@ -739,6 +747,9 @@ COMPLETION_VISUAL_LOOK = str(APP_CONFIG.get("completion_visual_look", "1")).stri
 # script that does not parse) sends the final reply back once per set of problems. 0 turns it off.
 COMPLETION_WRITE_PROBLEMS = str(APP_CONFIG.get("completion_write_problems", "1")).strip().lower() in (
     "1", "true", "yes", "on")
+# At the end of every run, however it ends, one note names what the write check and the page checks still find broken in the pages the run wrote
+# (a script never written, one that does not parse, two scripts declaring the same name). Reporting only: nothing is sent back to the model. Off by default.
+EXIT_INTEGRITY_NOTE = str(APP_CONFIG.get("exit_integrity_note", "0")).strip().lower() in ("1", "true", "yes", "on")
 # Eval mode: a run judged on what it leaves on disk (a measured experiment, a comparison) gets none of the steps that
 # cannot change that: the last-stretch ask to stop and write the answer, the optional look at a page, a screenshot no
 # test asked for. Every check whose result can lead to a fix stays. `full` (the default) changes nothing.
@@ -5470,7 +5481,9 @@ def _ground_execute_shell_description(specs: dict) -> None:
                   "where the shell is cmd" if wsl else "a POSIX shell (bash/sh)")
     check_cmd = "where <name>" if sys.platform == "win32" and not wsl else "command -v <name>"
     if wsl:
-        python_hint = "If you need Python, use `python3` (or `python`); `pip install` installs for the user. "
+        python_hint = ("If you need Python, use `python3` (or `python`); `pip install` installs for the user. "
+                       "The sandbox has no display and no tkinter, so a GUI program cannot open a window here: test "
+                       "its logic through functions you can call without a window, or say it could not be run. ")
     elif DISPOSABLE_CONTAINER:
         # In a task container the graders use the system interpreter, and
         # sys.executable is agent8088's private venv: advertising it sent
@@ -5687,6 +5700,28 @@ def _structured_text_argument(value, default="") -> str:
 RUNTIME_CONTEXT_HEADING = "\n\n## Runtime Context\n"
 
 
+# One line in the runtime context says which system the work runs on and where a file saved under a bare name lands, so a small model
+# does not invent paths. The shell tool already says it for commands; this covers the file tools. Off by default.
+ENVIRONMENT_FACTS = str(APP_CONFIG.get("environment_facts", "0")).strip().lower() in ("1", "true", "yes", "on")
+
+def _environment_facts_line() -> str:
+    """Which system the work runs on and where the file tools put a file given a bare name."""
+    system = {"win32": "Windows", "darwin": "macOS"}.get(sys.platform, "Linux")
+    return (f"- Files: this computer runs {system}. A file tool given a bare file name saves it in {ARTIFACTS_ROOT}; "
+            "give a full path to put it somewhere else, and use the paths the tools print rather than ones you assume.\n")
+
+
+# One line in the runtime context tells the model that each reply either makes a tool call or is the final answer. A small model sometimes
+# sends an empty reply or ends a turn by describing what it will do next; the harness already retries those, and this asks for them not to
+# happen. On by default, since most of the models run here are small; act_or_answer_rule=0 turns it off.
+ACT_OR_ANSWER_RULE = str(APP_CONFIG.get("act_or_answer_rule", "1")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _act_or_answer_line() -> str:
+    return ("- Replies: every reply either makes a tool call that moves the work forward or is your final answer (or one question "
+            "when you are truly blocked). Never send an empty reply, and never end by only saying what you will do next.\n")
+
+
 def render_runtime_context(now=None, channel: str = "", chat_type: str = "") -> str:
     """Tell the model what day it is, and which model/channel it's running as.
 
@@ -5717,6 +5752,10 @@ def render_runtime_context(now=None, channel: str = "", chat_type: str = "") -> 
         "time-sensitive, or scheduled, search rather than answering from memory.\n",
         model_line,
     ]
+    if ENVIRONMENT_FACTS:
+        lines.append(_environment_facts_line())
+    if ACT_OR_ANSWER_RULE:
+        lines.append(_act_or_answer_line())
     if channel:
         kind = "a direct message" if chat_type == "private" else "a group/channel"
         lines.append(f"- You are replying over the messaging gateway, on {channel}, in "
@@ -6354,6 +6393,125 @@ def _backup_original(target: Path) -> str:
     except Exception as exc:  # noqa: BLE001 -- a backup must never stop the write it protects
         _log.debug("file backup failed for %s: %s", target, exc)
         return ""
+
+
+# --- Restore points at the last verified state -----------------------------------------
+# When a run ends VERIFIED or PARTLY VERIFIED, the files it changed are copied to
+# <data dir>/restore_points/<id>/ with a manifest. A later run that breaks them can be
+# undone by a person with /restore; nothing is ever restored automatically. The backups
+# above keep a file's original; a restore point keeps the last state that checked out.
+RESTORE_POINTS = str(APP_CONFIG.get("restore_points", "1")).strip().lower() in ("1", "true", "yes", "on")
+RESTORE_POINT_KEEP = max(1, _config_int("restore_point_keep", 10))
+RESTORE_POINT_MAX_BYTES = max(0, _config_int("restore_point_max_mb", 50)) * 1024 * 1024
+_restore_last_signature: tuple = ()
+
+
+def _restore_root() -> Path:
+    return _agent_data_dir() / "restore_points"
+
+
+def _restore_files(trajectory) -> tuple[list, tuple]:
+    """The files this run changed that still exist, with their stat, and a signature of that state."""
+    files = []
+    for raw in dict.fromkeys(trajectory.landed_paths()):
+        path = Path(raw)
+        if path.is_file():
+            files.append((path.resolve(), path.stat()))
+    return files, tuple((str(path), stat.st_size, stat.st_mtime_ns) for path, stat in files)
+
+
+def _restore_point_is_current(trajectory) -> bool:
+    """Whether the newest restore point already holds the changed files exactly as they are now."""
+    try:
+        files, signature = _restore_files(trajectory)
+        return bool(files) and signature == _restore_last_signature
+    except Exception:  # noqa: BLE001 -- a note about a copy must never stop the run
+        return False
+
+
+def _save_last_good_point(trajectory, *, trace=None, turn: int = 0) -> str:
+    """Keep the changed files as a restore point while a check passes on them, during the run.
+
+    A small model often reaches a working state and then rewrites it into a broken one. A point saved only when the run
+    ends as VERIFIED misses that state; this one is taken whenever the work is exercised or tested at its current state.
+    The same state is saved once. Returns the point's id, or ""."""
+    if trajectory is None or trajectory.assurance() not in ("tested", "exercised"):
+        return ""
+    point = _save_restore_point(trajectory, "CHECK PASSED")
+    if point:
+        trajectory.data["restore_point"] = point
+        if trace is not None:
+            trace.append({"turn": turn, "type": "restore_point", "id": point})
+    return point
+
+
+def _save_restore_point(trajectory, level: str) -> str:
+    """Copy the files this run changed aside as a restore point; return its id, or "" when none was saved
+    (off, nothing changed, the same state as the last point, too large, or an error). Never blocks the run."""
+    global _restore_last_signature
+    if not RESTORE_POINTS or DISPOSABLE_CONTAINER or eval_mode() or trajectory is None:
+        return ""
+    try:
+        files, signature = _restore_files(trajectory)
+        if not files:
+            return ""
+        if signature == _restore_last_signature:
+            return ""
+        total = sum(stat.st_size for _, stat in files)
+        if RESTORE_POINT_MAX_BYTES and total > RESTORE_POINT_MAX_BYTES:
+            _log.info("no restore point: %d bytes is over restore_point_max_mb", total)
+            return ""
+        point_id = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        folder = _restore_root() / point_id
+        folder.mkdir(parents=True, exist_ok=True)
+        entries = []
+        for number, (path, stat) in enumerate(files):
+            copy = folder / f"{number:03d}-{path.name}"
+            shutil.copy2(path, copy)
+            entries.append({"path": str(path), "copy": copy.name, "bytes": stat.st_size})
+        manifest = {"id": point_id, "created": datetime.now().isoformat(timespec="seconds"), "verdict": level,
+                    "workspace": str(PROJECT_ROOT), "goal": str(trajectory.data.get("goal") or "")[:200],
+                    "files": entries}
+        (folder / "manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
+        _restore_last_signature = signature
+        points = sorted((p for p in _restore_root().iterdir() if p.is_dir()), key=lambda p: p.name)
+        for old in points[:-RESTORE_POINT_KEEP]:
+            shutil.rmtree(old, ignore_errors=True)
+        return point_id
+    except Exception as exc:  # noqa: BLE001 -- a restore point must never stop the run
+        _log.debug("restore point failed: %s", exc)
+        return ""
+
+
+def list_restore_points(workspace: str | None = None) -> list[dict]:
+    """Saved restore points, newest first; only those of `workspace` when it is given."""
+    points = []
+    root = _restore_root()
+    if not root.is_dir():
+        return points
+    for folder in sorted((p for p in root.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True):
+        try:
+            manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if workspace is None or manifest.get("workspace") == workspace:
+            points.append(manifest)
+    return points
+
+
+def restore_from_point(point_id: str) -> list[str]:
+    """Copy a restore point's files back to where they were. Returns the paths written. Only ever called after a
+    person confirmed it."""
+    folder = _restore_root() / point_id
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    written = []
+    for entry in manifest.get("files", []):
+        target = Path(entry["path"])
+        _backup_original(target)   # the current version is kept too, so a restore can itself be undone
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(folder / entry["copy"], target)
+        written.append(str(target))
+    return written
 
 
 AGENTS_DIR = Path(APP_CONFIG.get("agents_dir", str(APP_DIR / "agents"))).expanduser()
@@ -8304,8 +8462,9 @@ def _shell_missing_program_note(result: str) -> str:
         return result
     names = ", ".join(f"'{p}'" for p in programs)
     verb = "is" if len(programs) == 1 else "are"
+    alternatives = "".join(_program_alternative(p) for p in programs)
     return (f"{text}\n[note: {names} {verb} not installed where this command ran "
-            "(the shell reported 'command not found'); install it or use another tool]")
+            f"(the shell reported 'command not found'); install it or use another tool.{alternatives}]")
 
 
 def _missing_binary_hint(program: str, result: str) -> str:
@@ -13776,6 +13935,9 @@ def _exec_service(name: str, args: dict) -> str:
     else:
         registry.stop(service.name)
         head = f"Service {service.name} exited before it answered. Its last output is below."
+    if service.moved_from:
+        head += (f" Port {service.moved_from} was already in use on this computer, so it was started on port "
+                 f"{service.port} instead; use the address above, not {service.moved_from}.")
     return head + (f"\n{_wrap_untrusted(log, f'service {service.name}')}" if log else "")
 
 
@@ -14681,7 +14843,7 @@ def _tool_arg_parse_error(name: str, raw: str) -> str:
 # 'url'", "sandboxed execution requires 'code'"). Matching only the first meant
 # the search loop — eight identical argument-less calls — went uncorrected.
 _MISSING_ARG_RE = re.compile(
-    r"^Error: .*?(was called with no arguments|requires '\w+'|called with invalid arguments)")
+    r"^Error: .*?(was called with no arguments|was called without '\w+'|requires '\w+'|called with invalid arguments)")
 
 
 def _is_missing_argument_error(result: str) -> bool:
@@ -14726,7 +14888,17 @@ def _is_parse_error_result(result: str) -> bool:
     return (result or "").lstrip().startswith("Error: could not parse the arguments for ")
 
 
-def _tool_arg_missing_error(name: str, missing: str) -> str:
+def _received_args_phrase(args) -> str:
+    """What a call did send, by name and size ("content (1606 characters)"), or "" when nothing came."""
+    parts = []
+    for key, value in (args or {}).items():
+        if str(key).startswith("__"):
+            continue
+        parts.append(f"{key} ({len(value)} characters)" if isinstance(value, str) and len(value) > 40 else str(key))
+    return ", ".join(parts[:4])
+
+
+def _tool_arg_missing_error(name: str, missing: str, args=None) -> str:
     """Message for a call whose argument block never arrived at all.
 
     The mirror of _tool_arg_parse_error, and it needs the same care for the
@@ -14735,6 +14907,12 @@ def _tool_arg_missing_error(name: str, missing: str) -> str:
     block entirely re-sent the identical shape rather than adding one. Name the
     block that is missing, and show one it can copy.
     """
+    received = _received_args_phrase(args)
+    if received:
+        # Say what arrived: "no arguments" is false here, and a model told so doubts that the file it wrote was read.
+        return (f"Error: '{name}' was called without '{missing}'; it did send {received}. Send the whole call again "
+                f"with '{missing}' in the ✿ARGS✿ block, e.g. "
+                f'✿ARGS✿: {json.dumps({missing: "..."})}')
     return (f"Error: '{name}' was called with no arguments. Send an ✿ARGS✿ "
             f"block containing '{missing}', e.g. "
             f'✿ARGS✿: {json.dumps({missing: "..."})}')
@@ -16089,7 +16267,7 @@ def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) ->
     if mode == "read_text":
         raw_path = _tool_path(spec, args)
         if not raw_path:
-            return _tool_arg_missing_error(name, spec.get("path_arg", "filename"))
+            return _tool_arg_missing_error(name, spec.get("path_arg", "filename"), args)
         if isinstance(raw_path, str) and re.match(r"^(?:[a-z][a-z0-9+.-]*:)?//", raw_path, re.IGNORECASE):
             return efficiency.tool_error(
                 "invalid_input",
@@ -16270,7 +16448,7 @@ def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) ->
         command = "write_file"
         write_path = _tool_path(spec, args)
         if not write_path:
-            return _tool_arg_missing_error(name, spec.get("path_arg") or "filename")
+            return _tool_arg_missing_error(name, spec.get("path_arg") or "filename", args)
         try:
             if name in _TRANSFER_TOOLS:
                 if not str(args.get("source") or "").strip():
@@ -17043,6 +17221,95 @@ _INSTALL_HINTS = {
     "docker": "install Docker Desktop or Docker Engine (https://docs.docker.com/get-docker/)",
 }
 
+# What usually does the same job when a common program is missing. A failure that names the valid alternative is acted on
+# far more often by a small model than one that only says what failed.
+_PROGRAM_ALTERNATIVES = {
+    "python": "python3", "py": "python3", "pip": "python3 -m pip", "pip3": "python3 -m pip",
+    "nodejs": "node", "xxd": "od -A x -t x1z <file>", "hexdump": "od -A x -t x1z <file>",
+    "wget": "curl -L -o <file> <url>", "tree": "find . -maxdepth 3",
+    "jq": "python3 with the json module", "ifconfig": "ip addr",
+    "http-server": "python3 -m http.server", "live-server": "python3 -m http.server",
+    "serve": "python3 -m http.server",
+    "open": "screenshot_page for a page or view_image for a picture (there is no display here)",
+    "xdg-open": "screenshot_page for a page or view_image for a picture (there is no display here)",
+    "start": "screenshot_page for a page or view_image for a picture (there is no display here)",
+    "explorer": "screenshot_page for a page or view_image for a picture (there is no display here)",
+}
+_SIMILAR_SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache"})
+_SIMILAR_SCAN_CAP = 3000
+
+
+def _program_alternative(program: str) -> str:
+    """' Try <alternative> instead.' for a common missing program, else ''."""
+    stem = str(program or "").strip().lower()
+    stem = stem[:-4] if stem.endswith(".exe") else stem
+    alternative = _PROGRAM_ALTERNATIVES.get(stem)
+    return f" Try {alternative} instead." if alternative else ""
+
+
+def _similar_paths(missing, limit: int = 3) -> list[str]:
+    """Existing files whose name is close to a path that was not found, inside the project only.
+
+    Siblings with a close name come first, then files of the same name elsewhere in the project (a bounded walk).
+    Blocked paths are never named. Shown relative to the project when they are inside it."""
+    import difflib
+    try:
+        target = Path(str(missing))
+        name = target.name
+        if not name:
+            return []
+        roots = [root for root in (PROJECT_ROOT, ARTIFACTS_ROOT) if _is_dir(root)]
+
+        def inside(path: Path) -> bool:
+            return any(path == root or root in path.parents for root in roots)
+
+        found: list[Path] = []
+        folder = target.parent
+        if _is_dir(folder) and inside(folder.resolve()):
+            names = []
+            for number, entry in enumerate(os.scandir(folder)):
+                if number >= 500:
+                    break
+                names.append(entry.name)
+            found += [folder / close for close in difflib.get_close_matches(name, names, n=limit, cutoff=0.6)]
+        if len(found) < limit and roots:
+            seen = 0
+            wanted = name.lower()
+            for base, dirs, files in os.walk(roots[0]):
+                dirs[:] = [d for d in dirs if d not in _SIMILAR_SKIP_DIRS and not d.startswith(".")]
+                depth = len(Path(base).relative_to(roots[0]).parts)
+                if depth >= 4:
+                    dirs[:] = []
+                seen += len(files) + len(dirs)
+                found += [Path(base) / f for f in files if f.lower() == wanted]
+                if seen > _SIMILAR_SCAN_CAP or len(found) >= limit:
+                    break
+        shown = []
+        for path in dict.fromkeys(found):
+            if _check_path_zone(path) == "blocked" or path.resolve() == target.resolve():
+                continue
+            try:
+                shown.append(str(path.resolve().relative_to(PROJECT_ROOT)))
+            except ValueError:
+                shown.append(str(path))
+            if len(shown) >= limit:
+                break
+        return shown
+    except Exception:  # noqa: BLE001 -- a hint must never replace the error it adds to
+        return []
+
+
+# ValueError texts the operating system and the path functions raise for a path, never for a tool argument as such.
+_ENVIRONMENT_VALUE_ERROR = re.compile(
+    r"embedded null (?:character|byte)|\b(?:l?stat|open|chdir|scandir|listdir|access|readlink|realpath|mkdir)\b.*"
+    r"\bpath\b|path (?:too long|is too long)|filename too long|path (?:contains|has) (?:invalid|illegal)|"
+    r"invalid (?:path|filename|file name)", re.IGNORECASE)
+
+
+def _is_environment_value_error(error: Exception) -> bool:
+    """A ValueError raised by the operating system on a path, not by checking the model's arguments."""
+    return isinstance(error, ValueError) and bool(_ENVIRONMENT_VALUE_ERROR.search(str(error)))
+
 
 def _not_found_tool_error(error: FileNotFoundError) -> str:
     """Name the missing file or program instead of "something was not found"."""
@@ -17067,8 +17334,13 @@ def _not_found_tool_error(error: FileNotFoundError) -> str:
         action = (f"`{stem}` is not installed or not on PATH. Do the job another way with the tools you "
                   f"have if you can; otherwise tell the user ({hint}). Do not try to install it yourself."
                   if hint else f"`{stem}` is not installed or not on PATH. Use another tool, or tell the user it is missing.")
-        return efficiency.tool_error('not_found', f'Program not found: {stem}', action, recoverable=True)
-    return efficiency.tool_error('not_found', f'File not found: {missing}',
+        return efficiency.tool_error('not_found', f'Program not found: {stem}.{_program_alternative(stem)}',
+                                     action, recoverable=True)
+    similar = _similar_paths(missing)
+    message = f'File not found: {missing}'
+    if similar:
+        message += ". Files with a similar name: " + ", ".join(similar)
+    return efficiency.tool_error('not_found', message,
         'Check the path (list the directory first), correct the arguments, then retry.', recoverable=True)
 
 
@@ -17442,8 +17714,17 @@ def exec_tool(name: str, arguments: str, depth: int = 0) -> str:
             'Choose an accessible path or another way to do this; ask the user only if this exact '
             'path is required. Do not bypass permissions.')
     except (ValueError, TypeError) as e:
-        result = efficiency.tool_error('invalid_input', str(e),
-            'Inspect the tool schema and correct the input; do not repeat unchanged arguments.', recoverable=True)
+        if _is_environment_value_error(e):
+            # The operating system refused a path the harness built (a NUL byte, an over-long or malformed path), not
+            # the model's arguments. Calling it invalid input told a small model in our tests its command was wrong,
+            # and it gave up on checking instead of trying another way.
+            _log.warning("environment error in tool %s", name, exc_info=True)
+            result = efficiency.tool_error('environment', str(e),
+                'This failed in the environment, not because of your arguments. Try another way to do or check this '
+                '(a different command or tool); if none works, say plainly that it could not be run.', recoverable=True)
+        else:
+            result = efficiency.tool_error('invalid_input', str(e),
+                'Inspect the tool schema and correct the input; do not repeat unchanged arguments.', recoverable=True)
     except (AgentInterrupted, TurnBudgetExceeded):
         raise  # ESC inside a tool (a sub-agent, a document run) ends the turn
     except Exception as e:
@@ -17572,6 +17853,10 @@ def _escape_invalid_backslashes(raw: str) -> str:
     return "".join(out)
 
 
+# Tool arguments that a strict JSON parse rejects but that are clearly one call (a bare key, single quotes, the ARGS marker in front,
+# a sentence after the closing brace) are repaired, never guessed: a reply cut off mid-value still fails as before. Off by default.
+LENIENT_TOOL_ARGS = str(APP_CONFIG.get("lenient_tool_args", "0")).strip().lower() in ("1", "true", "yes", "on")
+
 def _loads_tool_args(raw: str):
     """json.loads for model-emitted arguments, tolerant of unescaped newlines.
 
@@ -17581,7 +17866,15 @@ def _loads_tool_args(raw: str):
     try:
         parsed = json.loads(raw)
     except ValueError:
-        parsed = json.loads(_escape_control_chars_in_strings(_escape_invalid_backslashes(raw)))
+        try:
+            parsed = json.loads(_escape_control_chars_in_strings(_escape_invalid_backslashes(raw)))
+        except ValueError:
+            from agent8088 import lenient_args
+            recovered = lenient_args.recover(raw) if LENIENT_TOOL_ARGS else None
+            if recovered is None:
+                raise
+            _log.info("tool arguments repaired (%d characters)", len(raw))
+            parsed = recovered
     return _unwrap_args_envelope(parsed)
 
 
@@ -20311,7 +20604,8 @@ def run_agent(messages, *, budget=None, memory_identity=None, memory_run_id=None
     subagent is handed a delegated task rather than something a human said, so it
     neither recalls nor writes.
     """
-    global _active_budget
+    global _active_budget, _result_view_window
+    previous_view_window = _result_view_window
     if _active_budget is None:
         # MCP servers connect in the background at startup; their tools must be
         # registered before this turn's tool list is built.
@@ -20488,6 +20782,7 @@ def run_agent(messages, *, budget=None, memory_identity=None, memory_run_id=None
                                      source_channel=memory_source_channel,
                                      in_background=memory_background)
         _active_budget = previous
+        _result_view_window = previous_view_window
         _document_progress, _document_interrupt, _document_root = old_document_hooks
 
 
@@ -20778,7 +21073,8 @@ class _TaskStateNotes:
     The note is added to the end of the newest tool result *before* that result is first sent, and the message is not touched
     again, so every earlier message stays exactly as the server saw it. A note is added when the state changed, when no note
     is left in the conversation (the first one, or after a compaction dropped them), and every `refresh` turns while
-    something is still open. Never to a message the person wrote, and never beyond `limit` notes."""
+    something is still open. Never to a message the person wrote. Past `limit` notes only a full note is added, and only when no
+    note is left in the conversation."""
 
     def __init__(self, refresh: int | None = None, limit: int | None = None):
         self.refresh = TASK_STATE_REFRESH_TURNS if refresh is None else max(1, int(refresh))
@@ -20811,7 +21107,9 @@ class _TaskStateNotes:
         changed = signature != self.signature
         refresh_due = (present and not changed and trajectory.has_open_attention()
                        and self.turns_since >= self.refresh)
-        if not (changed or refresh_due or not present) or self.sent >= self.limit:
+        # The cap limits the change and repeat notes. When no note is left in the conversation (the first one, or after a
+        # compaction dropped them) a full note is always added, so a long run never goes on without its task state.
+        if not (changed or refresh_due or not present) or (present and self.sent >= self.limit):
             return False
         last = messages[-1]
         content = last.get("content")
@@ -20950,6 +21248,40 @@ _IMAGE_REMOVED_NOTE = ("[The image that came with this message was removed from 
                        "to save space; only the most recent images are kept.]")
 _IMAGE_WITHHELD_NOTE = ("[The image was not attached: this model has no image input. "
                         "Rely on the text above, or check the file another way.]")
+_IMAGE_UNREADABLE_NOTE = ("[The image that came with this message could not be read by the model server and was "
+                          "removed. Rely on the text that came with it, or make a new screenshot.]")
+# A server that takes images but could not read this one (a corrupt or truncated file, an unsupported encoding). Not a
+# limit and not "no image input": the model can still see, so only the image is dropped. One run in our tests ended with no
+# answer on "the image could not be read".
+_IMAGE_UNREADABLE_ERROR = re.compile(
+    r"(?:image|picture)\b[^.\n]{0,40}\b(?:could not|cannot|can't|couldn't|failed to|unable to) be "
+    r"(?:read|decoded|loaded|processed|opened)|cannot identify image file|"
+    r"(?:failed|unable) to (?:load|decode|read|process|open|parse) (?:the |an? )?(?:input )?image|"
+    r"invalid image|corrupt(?:ed)? image|image (?:data|file|bytes) (?:is|are) (?:invalid|corrupt)",
+    re.IGNORECASE)
+IMAGE_UNREADABLE_RETRIES = 2  # per run
+
+
+def _image_unreadable_error(error) -> bool:
+    return bool(_IMAGE_UNREADABLE_ERROR.search(str(error)))
+
+
+def _drop_newest_images(messages: list) -> int:
+    """Remove the image parts of the newest message that has any, leaving its text and a note. Returns how many."""
+    for message in reversed(messages):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        images = [part for part in content if isinstance(part, dict) and part.get("type") == "image_url"]
+        if not images:
+            continue
+        text = " ".join(str(part.get("text", "")) for part in content
+                        if isinstance(part, dict) and part.get("type") != "image_url").strip()
+        message["content"] = f"{text}\n{_IMAGE_UNREADABLE_NOTE}".strip()
+        return len(images)
+    return 0
+
+
 _model_vision_cache: dict = {}
 # Images per request a server accepts, learned from its refusal (vLLM's
 # --limit-mm-per-prompt answers "At most 1 image(s) may be provided in one
@@ -21180,6 +21512,21 @@ _STREAM_MODES = {"shell", "docker", "last_output", "browser"}
 _HEAD_FIRST_MODES = {"read_text"}
 
 
+def _set_result_view_window(tokens) -> None:
+    global _result_view_window
+    try:
+        _result_view_window = max(0, int(tokens or 0))
+    except (TypeError, ValueError):
+        _result_view_window = 0
+
+
+def _tool_result_limit() -> int:
+    """Characters of one tool result shown to the model: tool_result_max_chars when set, else scaled to the window."""
+    if _TOOL_RESULT_CHARS_SET or _result_view_window <= 32768:
+        return TOOL_RESULT_MAX_CHARS
+    return max(TOOL_RESULT_MAX_CHARS, min(TOOL_RESULT_VIEW_MAX_CHARS, _result_view_window // 10))
+
+
 def _tool_result_for_model(name: str, result: str) -> str:
     """Shape a tool result for the model without losing its verdict.
 
@@ -21218,7 +21565,7 @@ def _tool_result_for_model(name: str, result: str) -> str:
     elif _active_role == "subagent:auditor" and name in {"read_text", "last_output"}:
         limit = 12_000
     else:
-        limit = TOOL_RESULT_MAX_CHARS
+        limit = _tool_result_limit()
 
     mode = (TOOL_SPECS.get(name, {}).get("mode") or "").lower()
     streamed = mode in _STREAM_MODES
@@ -22534,7 +22881,7 @@ def _smoke_test_step(trajectory, written: list, report_only: bool = False):
             "smoke",
             completion_checks.continue_text(
                 f"The smoke test of what you built failed:\n{detail}",
-                "Continue: fix these problems, then check again with check_app."),
+                "Continue: fix these problems, then check again with check_app." + completion_checks.steer_fix()),
             unmet="the smoke test failed: " + "; ".join(Path(r.target).name for r in failures))
     if unverified and not failures and COMPLETION_SMOKE_TEST == "enforce":
         # Starting these in a read-only copy told nothing either way. Ask once for the one
@@ -22844,11 +23191,172 @@ def _write_check_note(name: str, args: dict, mutated: bool, trajectory) -> str:
     return f"\n[check: {target.name}: {problem}. Fix it before going on.]" if problem else ""
 
 
+# After a write to a page (or the script or stylesheet it loads) lands, the harness renders the page itself and adds the measurable findings to
+# the tool result in one line: a page error, a blank picture, a page that scrolls, text cut off by its box or outside the window, text hard
+# to read, empty bordered boxes. Quiet when there is nothing to say. At most auto_render_max renders per run, one per auto_render_every_edits
+# changes, never while the write check still reports a problem with the page. Reporting only. Off by default.
+AUTO_RENDER_CHECKS = str(APP_CONFIG.get("auto_render_checks", "0")).strip().lower() in ("1", "true", "yes", "on")
+AUTO_RENDER_MAX = max(1, _config_int("auto_render_max", 6))
+AUTO_RENDER_EVERY = max(1, _config_int("auto_render_every_edits", 2))
+
+_AUTO_RENDER_SUFFIXES = frozenset((".html", ".htm", ".js", ".mjs", ".css"))
+
+
+def _page_for_write(target: Path, trajectory) -> Path | None:
+    """The page a write belongs to: the page itself, or the newest page this run wrote in the same folder tree."""
+    if target.suffix.lower() in render_check.PAGE_SUFFIXES:
+        return target
+    for path in reversed(trajectory.landed_paths()):
+        page = Path(str(path))
+        if page.suffix.lower() in render_check.PAGE_SUFFIXES and page.is_file() and (
+                page.parent == target.parent or page.parent in target.parents):
+            return page
+    return None
+
+
+def _page_content_key(page: Path) -> str:
+    """Changes when the page or a local script or stylesheet it loads changes."""
+    parts = []
+    try:
+        text = page.read_text(encoding="utf-8-sig", errors="replace")
+        parts.append(f"{page.name}:{len(text)}:{hash(text)}")
+        for ref in re.findall(r"""(?:src|href)\s*=\s*["']([^"'#?]+)""", text, re.IGNORECASE):
+            if re.match(r"^(?:[a-z][a-z0-9+.-]*:|//)", ref, re.IGNORECASE):
+                continue
+            local = page.parent / ref
+            if local.is_file() and local.suffix.lower() in (".js", ".mjs", ".css"):
+                body = local.read_text(encoding="utf-8-sig", errors="replace")
+                parts.append(f"{ref}:{len(body)}:{hash(body)}")
+    except OSError:
+        return ""
+    return "|".join(parts)
+
+
+def _auto_render_note(name: str, args: dict, mutated: bool, trajectory) -> str:
+    """After a page (or its script or stylesheet) was written: the page rendered by the harness, and what is measurably wrong, in one line.
+
+    "" when switched off, when the write was not a page file, while the write check still reports the page, when too little changed
+    since the last render, when the budget is spent or no browser is installed, and when the page looks fine."""
+    if (not AUTO_RENDER_CHECKS or trajectory is None or name not in _WRITE_CHECK_TOOLS or not mutated
+            or str(args.get("mode") or "").lower() == "append"):
+        return ""
+    filename = str(args.get("filename") or "")
+    if not filename:
+        return ""
+    try:
+        target = resolve_write_path(filename).resolve()
+    except (OSError, ValueError, RuntimeError):
+        return ""
+    if target.suffix.lower() not in _AUTO_RENDER_SUFFIXES or not target.is_file():
+        return ""
+    page = _page_for_write(target, trajectory)
+    if page is None:
+        return ""
+    state = trajectory.data.setdefault("auto_render", {"n": 0, "last_mut": -999, "key": "", "off": False})
+    mutations = trajectory.mutation_count()
+    if state["off"] or state["n"] >= AUTO_RENDER_MAX:
+        return ""
+    if state["n"] and mutations - state["last_mut"] < AUTO_RENDER_EVERY:
+        return ""
+    _recheck_write_problems(trajectory)
+    if any(Path(str(p)).name == page.name for p in trajectory.write_problems()):
+        return ""
+    key = _page_content_key(page)
+    if not key or key == state["key"]:
+        return ""
+    state.update(n=state["n"] + 1, last_mut=mutations, key=key)
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="a8088_render_") as folder:
+        png = Path(folder) / "page.png"
+        render = render_check.render_file(page, png, width=SCREENSHOT_WIDTH, height=SCREENSHOT_HEIGHT,
+                                          wait_ms=min(800, SCREENSHOT_MAX_WAIT_MS), full_page=False,
+                                          timeout=min(SCREENSHOT_TIMEOUT, 20), deny=_smoke_path_denied,
+                                          extra_probe=True)
+        if render.status != "ok":
+            state["off"] = True      # no browser, or it would not run here: do not try again this run
+            return ""
+        try:
+            findings = render_check.auto_findings(render, render_check.ink_share(png))
+        except (OSError, ValueError):
+            return ""
+    if not findings:
+        return ""
+    return f"\n[render: {page.name}: {findings}. Fix what is wrong before going on, or say why it is as intended.]"
+
+
 def _recheck_write_problems(trajectory) -> None:
     """Check again every file with a recorded problem, so a problem fixed since (by any tool) no longer counts."""
     if trajectory is not None and trajectory.write_problems():
         node = _write_check_node()
         trajectory.recheck_write_problems(lambda path: write_checks.check_file(Path(path), node))
+
+
+# Before a final reply is accepted for a run that wrote a page, the harness renders the page itself (and clicks it and presses a few keys) and,
+# if something measurable is wrong, sends the reply back with the findings. At most completion_render_gate_rounds times (default 2), only when the
+# page changed since the last render, never while the write check still reports it, not in the last stretch of the clock, and a render that does
+# not work ends it for the run. Whatever is still wrong at the end is named in the notes. Off by default.
+COMPLETION_RENDER_GATE = str(APP_CONFIG.get("completion_render_gate", "0")).strip().lower() in ("1", "true", "yes", "on")
+COMPLETION_RENDER_GATE_ROUNDS = max(1, _config_int("completion_render_gate_rounds", 2))
+
+def _render_gate_step(trajectory, written: list):
+    """The harness renders the page this run wrote; if something measurable is wrong, a Nudge with the findings. Else None."""
+    if not COMPLETION_RENDER_GATE or trajectory is None or _answer_time(_active_budget):
+        return None
+    state = trajectory.data.setdefault("render_gate", {"rounds": 0, "key": "", "findings": "", "path": "", "off": False})
+    if state["off"] or state["rounds"] >= COMPLETION_RENDER_GATE_ROUNDS:
+        return None
+    roots = [PROJECT_ROOT, ARTIFACTS_ROOT, Path.cwd()]
+    targets = app_check.deliverable_targets(
+        written, roots, reference_pages=getattr(trajectory, "data", {}).get("reference_paths", []))
+    pages = [t for t in targets if t.suffix.lower() in render_check.PAGE_SUFFIXES and t.is_file()]
+    if not pages:
+        return None
+    page = next((t for t in pages if t.name.lower() == "index.html"), pages[0])
+    _recheck_write_problems(trajectory)
+    if any(Path(str(p)).name == page.name for p in trajectory.write_problems()):
+        return None      # the write-problems check speaks for a page that is still broken
+    key = _page_content_key(page)
+    if not key or key == state["key"]:
+        return None      # this exact page was already checked
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="a8088_gate_") as folder:
+        png = Path(folder) / "page.png"
+        render = render_check.render_file(page, png, width=SCREENSHOT_WIDTH, height=SCREENSHOT_HEIGHT,
+                                          wait_ms=min(800, SCREENSHOT_MAX_WAIT_MS), full_page=False,
+                                          timeout=min(SCREENSHOT_TIMEOUT, 20), deny=_smoke_path_denied,
+                                          extra_probe=True, input_probe=True)
+        if render.status != "ok":
+            state["off"] = True
+            return None
+        try:
+            findings = render_check.auto_findings(render, render_check.ink_share(png))
+        except (OSError, ValueError):
+            state["off"] = True
+            return None
+    state.update(key=key, findings=findings, path=str(page))
+    if not findings:
+        return None
+    state["rounds"] += 1
+    return completion_checks.Nudge(
+        "render",
+        completion_checks.continue_text(
+            f"The harness rendered {page.name} and measured this: {findings}.",
+            "Continue: fix what is wrong with edit_file or write_file, then reply. If it is as you intended, say so in one line "
+            "and give your final answer."),
+        unmet=f"the rendered page still shows: {findings}")
+
+
+def _render_gate_note(trajectory) -> str:
+    """The end-of-run line for what the render gate found and the page still shows (the same page content as when it looked)."""
+    if not COMPLETION_RENDER_GATE or trajectory is None:
+        return ""
+    state = trajectory.data.get("render_gate") or {}
+    if not state.get("findings") or not state.get("path"):
+        return ""
+    page = Path(state["path"])
+    if _page_content_key(page) != state.get("key"):
+        return ""
+    return f"Render check ({page.name}): {state['findings']}."
 
 
 def _visual_look_step(trajectory, written: list, request: str):
@@ -22863,6 +23371,38 @@ def _visual_look_step(trajectory, written: list, request: str):
     if not trajectory.ask_to_look():
         return None
     return completion_checks.Nudge("look", completion_checks.VISUAL_LOOK_ASK)
+
+
+# After an empty reply, the reminder asks for less each time it has to be repeated (one small call naming the next step, then a way to
+# finish) instead of sending the same words again. Off by default.
+ESCALATING_EMPTY_RETRY = str(APP_CONFIG.get("escalating_empty_retry", "0")).strip().lower() in ("1", "true", "yes", "on")
+
+# An empty reply that the server counted as thousands of generated tokens was lost on the way (Ollama's gemma4 parser drops a tool call it
+# cannot read, such as a long file write, and returns nothing). The reminder after it then says so and asks for smaller parts, instead of
+# repeating the generic one. On by default; lost_reply_hint=0 leaves the reminder as it was.
+LOST_REPLY_HINT = str(APP_CONFIG.get("lost_reply_hint", "1")).strip().lower() in ("1", "true", "yes", "on")
+LOST_REPLY_MIN_TOKENS = 1500
+
+
+def _lost_reply_tokens(response, content, message) -> int:
+    """How many tokens the server says it generated for a reply that delivered almost nothing, or 0 when this is not that case."""
+    if not LOST_REPLY_HINT:
+        return 0
+    reported = int(getattr(getattr(response, "usage", None), "completion_tokens", 0) or 0)
+    if reported < LOST_REPLY_MIN_TOKENS:
+        return 0
+    delivered = _estimate_tokens(len(content or "") + len(_extract_reasoning(message)))
+    if reported - delivered < LOST_REPLY_MIN_TOKENS or reported < 2 * delivered:
+        return 0
+    return reported
+
+
+def _empty_reply_text(trajectory, attempt: int) -> str:
+    """The reminder to send after an empty reply: the usual one, or the escalating one when that is switched on."""
+    if not ESCALATING_EMPTY_RETRY:
+        return completion_checks.EMPTY_REPLY_ASK
+    hint = completion_checks.missing_file_hint(trajectory.write_problems()) if trajectory is not None else ""
+    return completion_checks.empty_reply_ask(attempt, hint)
 
 
 def _auto_qa_step(trajectory):
@@ -22909,6 +23449,20 @@ def _auto_qa_step(trajectory):
         unmet="the project's tests failed after the last change")
 
 
+# A completion reminder repeated with no tool run in between names its open item in one short line, and from the third time offers a way to
+# finish instead of the same demand. The wording of the first reminder and of the second is as before. Off by default.
+CONCRETE_REPEAT_REMINDER = str(APP_CONFIG.get("concrete_repeat_reminder", "0")).strip().lower() in ("1", "true", "yes", "on")
+
+# How many times the "these parts of the request do not show up in your files" reminder may be sent for the same list of parts. The match is
+# on words, so a part the files do cover in other words (or a sentence of the request that is not a feature) comes back again and again and
+# each time costs a whole-file rewrite. 0 (the default) keeps asking as long as the shared budget allows.
+SUBGOAL_REMINDER_CAP = max(0, _config_int("subgoal_reminder_cap", 0))
+
+# The reminders that ask for a fix or a missing part also say to change only the part that needs it with edit_file, not to rewrite a long
+# file. On by default; edit_steering=0 leaves the reminders as they were.
+EDIT_STEERING = str(APP_CONFIG.get("edit_steering", "1")).strip().lower() in ("1", "true", "yes", "on")
+completion_checks.EDIT_STEERING = EDIT_STEERING
+
 def _completion_nudge_text(trajectory, nudge) -> tuple[str, bool]:
     """The text to send for a completion check, and whether it repeats the last one.
 
@@ -22919,9 +23473,11 @@ def _completion_nudge_text(trajectory, nudge) -> tuple[str, bool]:
     ops = len(trajectory.data.get("operations") or [])
     last = trajectory.data.get("last_completion_nudge") or {}
     goal = str(trajectory.data.get("goal") or "")[:200]
-    trajectory.data["last_completion_nudge"] = {"kind": nudge.kind, "ops": ops, "goal": goal}
-    if last.get("kind") == nudge.kind and last.get("ops") == ops and last.get("goal") == goal:
-        return completion_checks.escalated_text(nudge), True
+    same = last.get("kind") == nudge.kind and last.get("ops") == ops and last.get("goal") == goal
+    repeats = int(last.get("repeats") or 0) + 1 if same else 0
+    trajectory.data["last_completion_nudge"] = {"kind": nudge.kind, "ops": ops, "goal": goal, "repeats": repeats}
+    if same:
+        return completion_checks.escalated_text(nudge, repeats, concise=CONCRETE_REPEAT_REMINDER), True
     return nudge.text, False
 
 
@@ -23002,7 +23558,11 @@ def _next_completion_nudge(budget, trajectory, *, reply: str, request: str, dept
                 roots=[PROJECT_ROOT, Path.cwd()])
             trajectory.mark_subgoals(open_items)
             if open_items:
-                nudge = completion_checks.subgoals_nudge(open_items, evidence=evidence is not None)
+                asked = trajectory.data.setdefault("subgoal_asks", {})
+                same_list = "|".join(open_items)
+                if not SUBGOAL_REMINDER_CAP or int(asked.get(same_list) or 0) < SUBGOAL_REMINDER_CAP:
+                    asked[same_list] = int(asked.get(same_list) or 0) + 1
+                    nudge = completion_checks.subgoals_nudge(open_items, evidence=evidence is not None)
     if nudge is None and depth == 0:
         nudge = _auto_qa_step(trajectory)
     if nudge is None and trajectory.request_verification():
@@ -23035,6 +23595,8 @@ def _next_completion_nudge(budget, trajectory, *, reply: str, request: str, dept
                 "Ask the user only for what only they can do; if you are blocked, "
                 "say exactly what is missing."),
             unmet="the reply hands the work back to the user instead of doing it")
+    if nudge is None and depth == 0:
+        nudge = _render_gate_step(trajectory, written)
     if nudge is None and depth == 0:
         nudge = _visual_look_step(trajectory, written, request)
     if nudge is None:
@@ -23313,6 +23875,19 @@ def _trace_held_answer(trace: list, trajectory, answer: str, turn=None) -> None:
         trace.append(step)
 
 
+def _exit_integrity_note(trajectory) -> str:
+    """The end-of-run line for pages that are still broken as delivered, or "". Read-only; runs on every way a run finishes."""
+    if not EXIT_INTEGRITY_NOTE or trajectory is None:
+        return ""
+    from agent8088 import integrity
+    try:
+        _recheck_write_problems(trajectory)
+        pages = [p for p in trajectory.landed_paths() if str(p).lower().endswith(integrity.PAGE_SUFFIXES)]
+        return integrity.exit_problems(trajectory.write_problems(), pages)
+    except (OSError, ValueError):
+        return ""
+
+
 def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str:
     """The controller's end-of-run notes, on every way a run can finish: an
     unverified change, the task-state review, and where any writes landed."""
@@ -23325,6 +23900,14 @@ def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str
         if level and level != "NOT VERIFIED":
             # The other three levels lead the notes; the reply stays the first thing a reader sees.
             notes.append(f"Verdict: {level} ({why}).")
+            if level in ("VERIFIED", "PARTLY VERIFIED") and not read_only and (
+                    _save_restore_point(trajectory, level) or _restore_point_is_current(trajectory)):
+                notes.append("A restore point of the changed files was saved; /restore lists it.")
+        if (level not in ("VERIFIED", "PARTLY VERIFIED") and not read_only
+                and trajectory.data.get("restore_point") and not _restore_point_is_current(trajectory)):
+            # The work passed a check earlier in the run and was changed after that: the state that passed is kept.
+            notes.append("An earlier state of the changed files passed a check and was kept as a restore point; "
+                         "/restore lists it.")
     assurance_line = _ASSURANCE_LINES.get(trajectory.assurance()) if trajectory is not None else None
     if assurance_line:
         notes.append(assurance_line)
@@ -23342,6 +23925,8 @@ def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str
         notes.append(f"Task-state note: {unmet}")
     if trajectory is not None and (smoke := trajectory.smoke_review()):
         notes.append(f"Smoke test: {smoke}")
+    if gate_note := _render_gate_note(trajectory):
+        notes.append(gate_note)
     if trajectory is not None and (backend_line := trajectory.backend_check_line()):
         notes.append(backend_line)
     if trajectory is not None and (backend := trajectory.backend_note()):
@@ -23358,6 +23943,8 @@ def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str
     if trajectory is not None and trajectory.check_failing():
         which = trajectory.failing_check_note(display_filter=_mask_system_content)
         notes.append(f"{CHECKS_FAILED_NOTE} {which}" if which else CHECKS_FAILED_NOTE)
+    if integrity_note := _exit_integrity_note(trajectory):
+        notes.append(integrity_note)
     if mirror_note:
         notes.append(mirror_note)
     location_note = (_workspace_note(trajectory, probe_backend=False) if read_only else _workspace_note(trajectory))
@@ -23372,6 +23959,15 @@ def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str
         # The one level that goes above the reply: something is wrong, and a reader must see it first.
         return f"NOT VERIFIED: {why}. Details are in the notes at the end.\n\n" + answer
     return answer
+# Looking up the tools again and again is not work. In small-model tests a run spent its early requests on
+# describe_capabilities and describe_tool (with different arguments, so the repeat cache did not catch it) and then
+# answered in prose. After DISCOVERY_CALL_LIMIT such calls in a row with no working tool between them, the next one is
+# answered with a short pointer instead of the catalogue. 0 turns it off.
+_DISCOVERY_TOOLS = frozenset({"describe_capabilities", "describe_tool"})
+DISCOVERY_CALL_LIMIT = max(0, _config_int("discovery_call_limit", 3))
+_DISCOVERY_LIMIT_NOTE = ("Not looked up again: you already have the tool list and the tool descriptions, and looking "
+                         "them up again does not move the work. Call the tool that does the next step now (for "
+                         "example write_file, edit_file, read_text or execute_shell), or give your answer.")
 _REPEAT_OBSERVATIONS = frozenset({
     "cli_anything_status", "cli_anything_list", "cli_anything_search",
     "cli_anything_info", "cli_anything_skill",
@@ -23535,6 +24131,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
 
     overflow_recovery_used = False  # one shrink-and-retry per run, never a loop
     image_limit_recovery_used = False  # one "fewer images" retry per run, never a loop
+    image_unreadable_retries = 0  # an image the server could not read: dropped and retried, IMAGE_UNREADABLE_RETRIES a run
     if system_prompt is None:
         system_prompt = lambda: current_system_prompt() + render_task_skill_docs(
             messages, allowed_tools() if callable(allowed_tools) else allowed_tools)
@@ -23580,6 +24177,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
     post_check_told = False   # POST_CHECK_CAP_NUDGE sent; the next text reply is final
     post_check_held = 0       # quiet turns that brought new evidence and were not counted against the allowance
     rewrite_counts: dict = {}  # path -> whole-file overwrites this run
+    discovery_streak = 0  # describe_capabilities/describe_tool calls in a row with no working tool between them
     edit_check = _new_edit_check_reminder()
     state_notes = _TaskStateNotes()   # used only when task_state_delivery=history
     last_text_answer = ""     # the reply a finishing nudge sent back, for the backstop
@@ -23788,6 +24386,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                     routing.mark_cooldown(_auto_provider, _auto_model, 60)
                     _log.warning("auto routing could not open %s: %s", _auto_provider, exc)
         turn_context_window, turn_completion_limit = _active_model_token_limits(loop_provider, loop_model)
+        _set_result_view_window(turn_context_window)
         # Auto-compaction: fires against *this* turn's real context window so
         # it stays correct across mid-session model switches. Skips once the
         # history can't shrink below keep+2 so a run that's already tight
@@ -23975,6 +24574,28 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                                    False)
                 except Exception:  # noqa: BLE001 -- the resend matters more than the record
                     pass
+            if (response is None and image_limit is None and not rejected
+                    and image_unreadable_retries < IMAGE_UNREADABLE_RETRIES and _image_unreadable_error(e)):
+                # The server takes images but could not read this one. Drop only it and ask again; the model keeps
+                # its image input for the next screenshot.
+                removed = _drop_newest_images(messages)
+                if removed:
+                    image_unreadable_retries += 1
+                    if trace is not None:
+                        trace.append({"turn": turn, "type": "image_unreadable", "removed": removed})
+                    try:
+                        with spin("thinking..."):
+                            response = _create_completion_with_fallback(
+                                messages, round_tools_def, temperature=temperature,
+                                system_prompt=round_system_prompt, on_token=on_token,
+                                interrupt_check=interrupt_check, trace=trace, turn=turn,
+                                max_tokens=turn_max_tokens, client_override=loop_client,
+                                provider_override=loop_provider, model_override=loop_model,
+                                on_retry=_retry_notice, on_stream_reset=on_stream_reset)
+                    except (AgentInterrupted, TurnBudgetExceeded):
+                        raise
+                    except Exception as retry_error:  # noqa: BLE001 -- reported below like any model error
+                        response, e = None, retry_error
             if image_limit is not None:
                 # The server takes fewer images per request than the conversation
                 # holds. Remember its limit for this model, drop the oldest images
@@ -24405,6 +25026,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
             # Whether the model itself said something. The fallbacks below stand in
             # for an empty reply and must never be offered to the user as a plan.
             model_replied = bool(answer.strip())
+            lost_tokens = _lost_reply_tokens(response, content, message) if not answer.strip() else 0
 
             # No tool has run yet for a request that asks for work, and the reply is empty or only says what comes
             # next: the work has not started. Asking for "your final answer, no tools" here, or spending the
@@ -24419,10 +25041,11 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                     thinking_off_retry = True
                 if on_result:
                     on_result("error", "No work started yet — asking the model to begin.")
-                messages.append(_harness_turn(completion_checks.NOT_STARTED_ASK))
+                messages.append(_harness_turn(completion_checks.NOT_STARTED_ASK
+                                              + (completion_checks.lost_reply_note(lost_tokens) if lost_tokens else "")))
                 if trace is not None:
                     trace.append({"turn": turn, "type": "not_started", "empty": not answer,
-                                  "asks": not_started_asks})
+                                  "asks": not_started_asks, "lost_tokens": lost_tokens})
                 continue
 
             # Reasoning-only / empty turn: nudge once for a plain answer rather than
@@ -24449,13 +25072,14 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                     and completion_checks.asks_for_work(request_text)):
                     # Mid-task an empty reply is a stall, not a finish: ask to carry on. So is one before any tool has
                     # run on a request for work: "do not call any tools" there ends the run with nothing done.
-                    messages.append(_harness_turn(completion_checks.EMPTY_REPLY_ASK))
+                    messages.append(_harness_turn(_empty_reply_text(trajectory, empty_retries)
+                                                  + (completion_checks.lost_reply_note(lost_tokens) if lost_tokens else "")))
                 else:
                     messages.append(_harness_turn("You did not provide an answer. Reply now with your final answer in "
                         "plain text. Do not think out loud and do not call any tools."))
                 if trace is not None:
                     trace.append({"turn": turn, "type": "empty_answer", "pending": work_pending,
-                                  "thinking_off": True})
+                                  "thinking_off": True, "lost_tokens": lost_tokens})
                 continue
 
             if not answer:
@@ -24794,6 +25418,22 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                 round_repeated = True
                 continue
 
+            if name in _DISCOVERY_TOOLS and "__parse_error__" not in args:
+                discovery_streak += 1
+                if DISCOVERY_CALL_LIMIT and discovery_streak > DISCOVERY_CALL_LIMIT:
+                    result = _DISCOVERY_LIMIT_NOTE
+                    tool_outputs.append(result)
+                    if on_result:
+                        on_result(name, result)
+                    if turn_tools is not None:
+                        turn_tools.append({"name": name, "arguments": args, "result": result, "blocked": True})
+                    messages.append({"role": "user", "content": f"{_TOOL_RESULT_PREFIX}{name}):\n{result}"})
+                    if trace is not None:
+                        trace.append({"turn": turn, "type": "discovery_limit", "streak": discovery_streak})
+                    continue
+            else:
+                discovery_streak = 0
+
             rewrite_note = ""
             if (name == "write_file" and MAX_FILE_REWRITES and "__parse_error__" not in args
                     and str(args.get("mode") or "overwrite").strip().lower() == "overwrite"
@@ -24917,6 +25557,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                     trajectory.settle_check_app(result, path=check_app_path)
                 if isinstance(result, str) and not result.startswith(_IMAGE_MARKER_PREFIX):
                     result += _write_check_note(name, args, mutated, trajectory)
+                    result += _auto_render_note(name, args, mutated, trajectory)
                     result += _shrink_note(name, args, mutated, size_before)
                     result += _repeat_failure_note(trajectory)
                 if on_trajectory_state:
@@ -25283,6 +25924,8 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
             if granted and trace is not None:
                 trace.append({"turn": turn, "type": "turn_extension",
                               "from": granted[0], "to": granted[1]})
+            if depth == 0:
+                _save_last_good_point(trajectory, trace=trace, turn=turn)
             if stall_watch is not None:
                 settled = (trajectory is not None and trajectory.mutation_count() > 0
                            and trajectory.data.get("verification") == "verified"
