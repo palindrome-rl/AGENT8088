@@ -5473,7 +5473,9 @@ def _ground_execute_shell_description(specs: dict) -> None:
                   "where the shell is cmd" if wsl else "a POSIX shell (bash/sh)")
     check_cmd = "where <name>" if sys.platform == "win32" and not wsl else "command -v <name>"
     if wsl:
-        python_hint = "If you need Python, use `python3` (or `python`); `pip install` installs for the user. "
+        python_hint = ("If you need Python, use `python3` (or `python`); `pip install` installs for the user. "
+                       "The sandbox has no display and no tkinter, so a GUI program cannot open a window here: test "
+                       "its logic through functions you can call without a window, or say it could not be run. ")
     elif DISPOSABLE_CONTAINER:
         # In a task container the graders use the system interpreter, and
         # sys.executable is agent8088's private venv: advertising it sent
