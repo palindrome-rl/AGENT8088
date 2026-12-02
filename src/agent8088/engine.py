@@ -5705,8 +5705,8 @@ def _environment_facts_line() -> str:
 
 # One line in the runtime context tells the model that each reply either makes a tool call or is the final answer. A small model sometimes
 # sends an empty reply or ends a turn by describing what it will do next; the harness already retries those, and this asks for them not to
-# happen. Off by default.
-ACT_OR_ANSWER_RULE = str(APP_CONFIG.get("act_or_answer_rule", "0")).strip().lower() in ("1", "true", "yes", "on")
+# happen. On by default, since most of the models run here are small; act_or_answer_rule=0 turns it off.
+ACT_OR_ANSWER_RULE = str(APP_CONFIG.get("act_or_answer_rule", "1")).strip().lower() in ("1", "true", "yes", "on")
 
 
 def _act_or_answer_line() -> str:
