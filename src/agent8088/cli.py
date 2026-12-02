@@ -2785,6 +2785,7 @@ COMMAND_SPECS = (
     ("new", "/new <name>", "Create a named persistent session", ()),
     ("sessions", "/sessions", "List named sessions", ()),
     ("resume", "/resume [name]", "Load a named session; with no name, release a /hold", ()),
+    ("restore", "/restore [number]", "List restore points of verified work, or restore one after confirming", ()),
     ("hold", "/hold", "Stop executing: no tools run and replies are text only until /continue", ()),
     ("continue", "/continue", "Release a /hold and let the agent work again", ()),
     ("finish", "/finish", "Wind up now: no more tools, a final answer with the verification verdict", ()),
@@ -2882,6 +2883,9 @@ COMMAND_DETAILS = {
     "new": "/new <name> creates a named session that is saved and can be resumed later.",
     "sessions": "Lists named sessions, newest first, with their message counts.",
     "resume": "/resume <name> loads a named session (see /sessions); /resume with no name releases a /hold, like /continue.",
+    "restore": "/restore lists the restore points saved when a run in this project ended VERIFIED or PARTLY VERIFIED; "
+               "/restore <number> shows its files and, after you confirm, copies them back. The current files are "
+               "backed up first. Nothing is ever restored automatically.",
     "hold": "/hold puts the session on hold: tools are not offered and nothing is executed, replies are text only, so you can ask for an update or a question. It lasts until /continue (or /resume with no name) or /finish, and is saved with the session.",
     "continue": "/continue releases a /hold; the next message runs normally with all tools.",
     "finish": "/finish asks the model for a final answer now with no tools, and adds the harness notes: verification level, unverified changes, unfinished files and any failing check. It does not run or fix anything, and it ends the hold.",
@@ -6322,6 +6326,42 @@ def cmd_sessions(_):
     console.print(t)
 
 
+def cmd_restore(rest):
+    """List this project's restore points, or restore one after the user confirms."""
+    points = A.list_restore_points(str(A.PROJECT_ROOT))
+    if not points:
+        console.print("[dim]no restore points for this project yet (one is saved when a run ends VERIFIED or "
+                      "PARTLY VERIFIED)[/dim]")
+        return
+    choice = rest.strip()
+    if not choice:
+        for number, point in enumerate(points, 1):
+            console.print(f"  {number}. {point.get('created', '')}  {point.get('verdict', '')}  "
+                          f"{len(point.get('files', []))} file(s)  {str(point.get('goal', ''))[:60]}")
+        console.print("[dim]/restore <number> shows the files and asks before copying them back[/dim]")
+        return
+    if not choice.isdigit() or not 1 <= int(choice) <= len(points):
+        console.print(f"[red]usage:[/red] /restore <number from 1 to {len(points)}>")
+        return
+    point = points[int(choice) - 1]
+    for entry in point.get("files", []):
+        console.print(f"  {entry.get('path')}")
+    try:
+        answer = console.input("Copy these files back over the current ones? The current ones are backed up first. "
+                               "[y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if answer not in ("y", "yes"):
+        console.print("[dim]nothing restored[/dim]")
+        return
+    try:
+        written = A.restore_from_point(point["id"])
+    except (OSError, ValueError, KeyError) as exc:
+        console.print(f"[red]could not restore:[/red] {exc}")
+        return
+    console.print(f"[green]restored {len(written)} file(s) from {point.get('created', point['id'])}[/green]")
+
+
 def cmd_resume(rest):
     if not rest.strip() and S.hold:
         cmd_continue("")
@@ -7605,7 +7645,7 @@ COMMANDS = {
     "status": cmd_status, "doctor": cmd_doctor, "dump": cmd_dump, "sandbox": cmd_sandbox, "mode": cmd_mode, "eval": cmd_eval,
     "local": cmd_local,
     "search": cmd_search,
-    "new": cmd_new, "sessions": cmd_sessions, "resume": cmd_resume, "reset": cmd_reset,
+    "new": cmd_new, "sessions": cmd_sessions, "resume": cmd_resume, "restore": cmd_restore, "reset": cmd_reset,
     "hold": cmd_hold, "continue": cmd_continue, "finish": cmd_finish,
     "compact": cmd_compact,
     "history": cmd_history, "trace": cmd_trace, "reasoning": cmd_reasoning, "thoughts": cmd_thoughts,
