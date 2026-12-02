@@ -5703,6 +5703,17 @@ def _environment_facts_line() -> str:
             "give a full path to put it somewhere else, and use the paths the tools print rather than ones you assume.\n")
 
 
+# One line in the runtime context tells the model that each reply either makes a tool call or is the final answer. A small model sometimes
+# sends an empty reply or ends a turn by describing what it will do next; the harness already retries those, and this asks for them not to
+# happen. Off by default.
+ACT_OR_ANSWER_RULE = str(APP_CONFIG.get("act_or_answer_rule", "0")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _act_or_answer_line() -> str:
+    return ("- Replies: every reply either makes a tool call that moves the work forward or is your final answer (or one question "
+            "when you are truly blocked). Never send an empty reply, and never end by only saying what you will do next.\n")
+
+
 def render_runtime_context(now=None, channel: str = "", chat_type: str = "") -> str:
     """Tell the model what day it is, and which model/channel it's running as.
 
@@ -5735,6 +5746,8 @@ def render_runtime_context(now=None, channel: str = "", chat_type: str = "") -> 
     ]
     if ENVIRONMENT_FACTS:
         lines.append(_environment_facts_line())
+    if ACT_OR_ANSWER_RULE:
+        lines.append(_act_or_answer_line())
     if channel:
         kind = "a direct message" if chat_type == "private" else "a group/channel"
         lines.append(f"- You are replying over the messaging gateway, on {channel}, in "
