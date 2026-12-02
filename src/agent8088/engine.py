@@ -616,6 +616,12 @@ CHARS_PER_TOKEN = max(1.0, _config_float("chars_per_token", 4.0))
 # stays reachable through read_content). 3,000 by default; raise it to match
 # the output window another tool expects.
 TOOL_RESULT_MAX_CHARS = max(500, _config_int("tool_result_max_chars", 3000))
+# With no tool_result_max_chars set, a model with a window above 32K tokens sees more of each result: about one tenth of
+# the window in characters, at most TOOL_RESULT_VIEW_MAX_CHARS. A small model that sees only the first 3,000 characters
+# of a 20 KB file rarely pages through the rest; it edits blind or rewrites the whole file. 32K and below keep 3,000.
+TOOL_RESULT_VIEW_MAX_CHARS = 12_000
+_TOOL_RESULT_CHARS_SET = str(APP_CONFIG.get("tool_result_max_chars", "")).strip() != ""
+_result_view_window = 0  # the context window of the running turn, in tokens; 0 outside a run
 # Not clamped to CONTEXT_WINDOW here -- that constant is only the *global*
 # fallback context, not the active model's real one. _active_model_token_limits
 # already does min(completion, context) against each call's actual resolved
@@ -20483,7 +20489,8 @@ def run_agent(messages, *, budget=None, memory_identity=None, memory_run_id=None
     subagent is handed a delegated task rather than something a human said, so it
     neither recalls nor writes.
     """
-    global _active_budget
+    global _active_budget, _result_view_window
+    previous_view_window = _result_view_window
     if _active_budget is None:
         # MCP servers connect in the background at startup; their tools must be
         # registered before this turn's tool list is built.
@@ -20660,6 +20667,7 @@ def run_agent(messages, *, budget=None, memory_identity=None, memory_run_id=None
                                      source_channel=memory_source_channel,
                                      in_background=memory_background)
         _active_budget = previous
+        _result_view_window = previous_view_window
         _document_progress, _document_interrupt, _document_root = old_document_hooks
 
 
@@ -21352,6 +21360,21 @@ _STREAM_MODES = {"shell", "docker", "last_output", "browser"}
 _HEAD_FIRST_MODES = {"read_text"}
 
 
+def _set_result_view_window(tokens) -> None:
+    global _result_view_window
+    try:
+        _result_view_window = max(0, int(tokens or 0))
+    except (TypeError, ValueError):
+        _result_view_window = 0
+
+
+def _tool_result_limit() -> int:
+    """Characters of one tool result shown to the model: tool_result_max_chars when set, else scaled to the window."""
+    if _TOOL_RESULT_CHARS_SET or _result_view_window <= 32768:
+        return TOOL_RESULT_MAX_CHARS
+    return max(TOOL_RESULT_MAX_CHARS, min(TOOL_RESULT_VIEW_MAX_CHARS, _result_view_window // 10))
+
+
 def _tool_result_for_model(name: str, result: str) -> str:
     """Shape a tool result for the model without losing its verdict.
 
@@ -21390,7 +21413,7 @@ def _tool_result_for_model(name: str, result: str) -> str:
     elif _active_role == "subagent:auditor" and name in {"read_text", "last_output"}:
         limit = 12_000
     else:
-        limit = TOOL_RESULT_MAX_CHARS
+        limit = _tool_result_limit()
 
     mode = (TOOL_SPECS.get(name, {}).get("mode") or "").lower()
     streamed = mode in _STREAM_MODES
@@ -24194,6 +24217,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                     routing.mark_cooldown(_auto_provider, _auto_model, 60)
                     _log.warning("auto routing could not open %s: %s", _auto_provider, exc)
         turn_context_window, turn_completion_limit = _active_model_token_limits(loop_provider, loop_model)
+        _set_result_view_window(turn_context_window)
         # Auto-compaction: fires against *this* turn's real context window so
         # it stays correct across mid-session model switches. Skips once the
         # history can't shrink below keep+2 so a run that's already tight
