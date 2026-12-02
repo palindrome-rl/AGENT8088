@@ -1577,6 +1577,17 @@ def empty_reply_ask(attempt: int, hint: str = "") -> str:
             "if you cannot go on, say in one plain sentence what is stopping you and finish.")
 
 
+def lost_reply_note(tokens: int) -> str:
+    """Added to the reminder after an empty reply that the server nevertheless counted as thousands of generated tokens.
+
+    A reply like that was lost on the way: some servers drop a tool call they cannot read (a long file written in one
+    piece, with a raw newline or a bad escape in its text) and hand back nothing. Asking again for the same call gets the
+    same loss, so the reminder says what probably happened and to send it in smaller parts."""
+    return (f" The server counted about {tokens} tokens in that reply but delivered almost none of it, which usually means "
+            "a tool call it could not read, often a long file written in one piece. Send it again in smaller parts: the first "
+            'part (about 3-4 KB) with write_file, then each further part with mode="append".')
+
+
 VERIFY_ASK = ("Continue, and also run what you changed: inspect or test the changed result with one "
               "suitable command, fix anything that fails, then reply. If it cannot be run here, say so plainly.")
 

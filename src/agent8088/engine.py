@@ -23202,6 +23202,26 @@ def _visual_look_step(trajectory, written: list, request: str):
 # finish) instead of sending the same words again. Off by default.
 ESCALATING_EMPTY_RETRY = str(APP_CONFIG.get("escalating_empty_retry", "0")).strip().lower() in ("1", "true", "yes", "on")
 
+# An empty reply that the server counted as thousands of generated tokens was lost on the way (Ollama's gemma4 parser drops a tool call it
+# cannot read, such as a long file write, and returns nothing). The reminder after it then says so and asks for smaller parts, instead of
+# repeating the generic one. On by default; lost_reply_hint=0 leaves the reminder as it was.
+LOST_REPLY_HINT = str(APP_CONFIG.get("lost_reply_hint", "1")).strip().lower() in ("1", "true", "yes", "on")
+LOST_REPLY_MIN_TOKENS = 1500
+
+
+def _lost_reply_tokens(response, content, message) -> int:
+    """How many tokens the server says it generated for a reply that delivered almost nothing, or 0 when this is not that case."""
+    if not LOST_REPLY_HINT:
+        return 0
+    reported = int(getattr(getattr(response, "usage", None), "completion_tokens", 0) or 0)
+    if reported < LOST_REPLY_MIN_TOKENS:
+        return 0
+    delivered = _estimate_tokens(len(content or "") + len(_extract_reasoning(message)))
+    if reported - delivered < LOST_REPLY_MIN_TOKENS or reported < 2 * delivered:
+        return 0
+    return reported
+
+
 def _empty_reply_text(trajectory, attempt: int) -> str:
     """The reminder to send after an empty reply: the usual one, or the escalating one when that is switched on."""
     if not ESCALATING_EMPTY_RETRY:
@@ -24791,6 +24811,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
             # Whether the model itself said something. The fallbacks below stand in
             # for an empty reply and must never be offered to the user as a plan.
             model_replied = bool(answer.strip())
+            lost_tokens = _lost_reply_tokens(response, content, message) if not answer.strip() else 0
 
             # No tool has run yet for a request that asks for work, and the reply is empty or only says what comes
             # next: the work has not started. Asking for "your final answer, no tools" here, or spending the
@@ -24805,10 +24826,11 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                     thinking_off_retry = True
                 if on_result:
                     on_result("error", "No work started yet — asking the model to begin.")
-                messages.append(_harness_turn(completion_checks.NOT_STARTED_ASK))
+                messages.append(_harness_turn(completion_checks.NOT_STARTED_ASK
+                                              + (completion_checks.lost_reply_note(lost_tokens) if lost_tokens else "")))
                 if trace is not None:
                     trace.append({"turn": turn, "type": "not_started", "empty": not answer,
-                                  "asks": not_started_asks})
+                                  "asks": not_started_asks, "lost_tokens": lost_tokens})
                 continue
 
             # Reasoning-only / empty turn: nudge once for a plain answer rather than
@@ -24835,13 +24857,14 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                     and completion_checks.asks_for_work(request_text)):
                     # Mid-task an empty reply is a stall, not a finish: ask to carry on. So is one before any tool has
                     # run on a request for work: "do not call any tools" there ends the run with nothing done.
-                    messages.append(_harness_turn(_empty_reply_text(trajectory, empty_retries)))
+                    messages.append(_harness_turn(_empty_reply_text(trajectory, empty_retries)
+                                                  + (completion_checks.lost_reply_note(lost_tokens) if lost_tokens else "")))
                 else:
                     messages.append(_harness_turn("You did not provide an answer. Reply now with your final answer in "
                         "plain text. Do not think out loud and do not call any tools."))
                 if trace is not None:
                     trace.append({"turn": turn, "type": "empty_answer", "pending": work_pending,
-                                  "thinking_off": True})
+                                  "thinking_off": True, "lost_tokens": lost_tokens})
                 continue
 
             if not answer:
