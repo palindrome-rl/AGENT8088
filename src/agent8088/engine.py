@@ -21248,6 +21248,40 @@ _IMAGE_REMOVED_NOTE = ("[The image that came with this message was removed from 
                        "to save space; only the most recent images are kept.]")
 _IMAGE_WITHHELD_NOTE = ("[The image was not attached: this model has no image input. "
                         "Rely on the text above, or check the file another way.]")
+_IMAGE_UNREADABLE_NOTE = ("[The image that came with this message could not be read by the model server and was "
+                          "removed. Rely on the text that came with it, or make a new screenshot.]")
+# A server that takes images but could not read this one (a corrupt or truncated file, an unsupported encoding). Not a
+# limit and not "no image input": the model can still see, so only the image is dropped. One run in our tests ended with no
+# answer on "the image could not be read".
+_IMAGE_UNREADABLE_ERROR = re.compile(
+    r"(?:image|picture)\b[^.\n]{0,40}\b(?:could not|cannot|can't|couldn't|failed to|unable to) be "
+    r"(?:read|decoded|loaded|processed|opened)|cannot identify image file|"
+    r"(?:failed|unable) to (?:load|decode|read|process|open|parse) (?:the |an? )?(?:input )?image|"
+    r"invalid image|corrupt(?:ed)? image|image (?:data|file|bytes) (?:is|are) (?:invalid|corrupt)",
+    re.IGNORECASE)
+IMAGE_UNREADABLE_RETRIES = 2  # per run
+
+
+def _image_unreadable_error(error) -> bool:
+    return bool(_IMAGE_UNREADABLE_ERROR.search(str(error)))
+
+
+def _drop_newest_images(messages: list) -> int:
+    """Remove the image parts of the newest message that has any, leaving its text and a note. Returns how many."""
+    for message in reversed(messages):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        images = [part for part in content if isinstance(part, dict) and part.get("type") == "image_url"]
+        if not images:
+            continue
+        text = " ".join(str(part.get("text", "")) for part in content
+                        if isinstance(part, dict) and part.get("type") != "image_url").strip()
+        message["content"] = f"{text}\n{_IMAGE_UNREADABLE_NOTE}".strip()
+        return len(images)
+    return 0
+
+
 _model_vision_cache: dict = {}
 # Images per request a server accepts, learned from its refusal (vLLM's
 # --limit-mm-per-prompt answers "At most 1 image(s) may be provided in one
@@ -24097,6 +24131,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
 
     overflow_recovery_used = False  # one shrink-and-retry per run, never a loop
     image_limit_recovery_used = False  # one "fewer images" retry per run, never a loop
+    image_unreadable_retries = 0  # an image the server could not read: dropped and retried, IMAGE_UNREADABLE_RETRIES a run
     if system_prompt is None:
         system_prompt = lambda: current_system_prompt() + render_task_skill_docs(
             messages, allowed_tools() if callable(allowed_tools) else allowed_tools)
@@ -24539,6 +24574,28 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                                    False)
                 except Exception:  # noqa: BLE001 -- the resend matters more than the record
                     pass
+            if (response is None and image_limit is None and not rejected
+                    and image_unreadable_retries < IMAGE_UNREADABLE_RETRIES and _image_unreadable_error(e)):
+                # The server takes images but could not read this one. Drop only it and ask again; the model keeps
+                # its image input for the next screenshot.
+                removed = _drop_newest_images(messages)
+                if removed:
+                    image_unreadable_retries += 1
+                    if trace is not None:
+                        trace.append({"turn": turn, "type": "image_unreadable", "removed": removed})
+                    try:
+                        with spin("thinking..."):
+                            response = _create_completion_with_fallback(
+                                messages, round_tools_def, temperature=temperature,
+                                system_prompt=round_system_prompt, on_token=on_token,
+                                interrupt_check=interrupt_check, trace=trace, turn=turn,
+                                max_tokens=turn_max_tokens, client_override=loop_client,
+                                provider_override=loop_provider, model_override=loop_model,
+                                on_retry=_retry_notice, on_stream_reset=on_stream_reset)
+                    except (AgentInterrupted, TurnBudgetExceeded):
+                        raise
+                    except Exception as retry_error:  # noqa: BLE001 -- reported below like any model error
+                        response, e = None, retry_error
             if image_limit is not None:
                 # The server takes fewer images per request than the conversation
                 # holds. Remember its limit for this model, drop the oldest images
