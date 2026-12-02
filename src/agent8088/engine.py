@@ -725,10 +725,12 @@ if COMPLETION_SMOKE_TEST not in ("off", "report", "enforce"):
 # caches prompts can only reuse a request that starts with the whole previous request, so it then re-reads the entire
 # conversation every turn. `history` says it once, when it changes, at the end of the newest tool result (and again every
 # task_state_refresh_turns turns while something is still open), so earlier messages and the system prompt never change.
-# At most task_state_max_notes notes per run. The one-shot nudges and the completion checks are not affected.
-TASK_STATE_DELIVERY = str(APP_CONFIG.get("task_state_delivery", "system")).strip().lower()
+# `history` is the default: a long run on a local server spends most of its time re-reading the prompt otherwise. Past
+# task_state_max_notes notes, a full note is still added whenever none is left in the conversation. The one-shot nudges
+# and the completion checks are not affected.
+TASK_STATE_DELIVERY = str(APP_CONFIG.get("task_state_delivery", "history")).strip().lower()
 if TASK_STATE_DELIVERY not in ("system", "history"):
-    TASK_STATE_DELIVERY = "system"
+    TASK_STATE_DELIVERY = "history"
 TASK_STATE_REFRESH_TURNS = max(1, _config_int("task_state_refresh_turns", 5))
 TASK_STATE_MAX_NOTES = max(1, _config_int("task_state_max_notes", 40))
 COMPLETION_SMOKE_TIMEOUT = max(5, _config_int("completion_smoke_timeout_seconds", 20))
@@ -20980,7 +20982,8 @@ class _TaskStateNotes:
     The note is added to the end of the newest tool result *before* that result is first sent, and the message is not touched
     again, so every earlier message stays exactly as the server saw it. A note is added when the state changed, when no note
     is left in the conversation (the first one, or after a compaction dropped them), and every `refresh` turns while
-    something is still open. Never to a message the person wrote, and never beyond `limit` notes."""
+    something is still open. Never to a message the person wrote. Past `limit` notes only a full note is added, and only when no
+    note is left in the conversation."""
 
     def __init__(self, refresh: int | None = None, limit: int | None = None):
         self.refresh = TASK_STATE_REFRESH_TURNS if refresh is None else max(1, int(refresh))
@@ -21013,7 +21016,9 @@ class _TaskStateNotes:
         changed = signature != self.signature
         refresh_due = (present and not changed and trajectory.has_open_attention()
                        and self.turns_since >= self.refresh)
-        if not (changed or refresh_due or not present) or self.sent >= self.limit:
+        # The cap limits the change and repeat notes. When no note is left in the conversation (the first one, or after a
+        # compaction dropped them) a full note is always added, so a long run never goes on without its task state.
+        if not (changed or refresh_due or not present) or (present and self.sent >= self.limit):
             return False
         last = messages[-1]
         content = last.get("content")

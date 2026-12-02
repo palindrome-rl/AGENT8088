@@ -1,6 +1,6 @@
 """The controller's task state can reach the model in the conversation, once, when it changes, instead of in the system prompt on
 every turn (task_state_delivery=history). The point: every model request then starts with the whole previous request, which is
-what lets a server's prompt cache reuse it. The default (`system`) is unchanged."""
+what lets a server's prompt cache reuse it. This is the default; `system` keeps the old behaviour."""
 import json
 
 import pytest
@@ -235,5 +235,25 @@ def test_in_system_mode_the_system_prompt_still_carries_the_state_and_changes(en
     assert not all(_extends(requests[i - 1], requests[i]) for i in range(1, len(requests)))
 
 
-def test_default_is_the_old_behaviour(engine):
-    assert engine.TASK_STATE_DELIVERY == "system"
+def test_default_keeps_the_system_prompt_stable(engine):
+    assert engine.TASK_STATE_DELIVERY == "history"
+
+
+def test_past_the_cap_a_full_note_still_follows_a_compaction(engine):
+    state = _state(("write_file", "done"))
+    notes = engine._TaskStateNotes(refresh=1, limit=2)
+    messages = [{"role": "user", "content": "go"}]
+    for i in range(5):
+        messages += [{"role": "assistant", "content": "x"}, _tool_result()]
+        state.data["untested_changes"] = [f"f{i}.py"]
+        notes.deliver(messages, state)
+    assert notes.sent == 2
+    # A compaction dropped every note: the next tool result gets a full one although the cap is spent.
+    messages[:] = [{"role": "system", "content": "Conversation summary:\nsomething"}, {"role": "user", "content": "go"},
+                   {"role": "assistant", "content": "x"}, _tool_result()]
+    assert notes.deliver(messages, state)
+    assert "Goal:" in messages[-1]["content"]
+    # and with that note present the cap holds again
+    messages += [{"role": "assistant", "content": "x"}, _tool_result()]
+    state.data["untested_changes"] = ["other.py"]
+    assert not notes.deliver(messages, state)
