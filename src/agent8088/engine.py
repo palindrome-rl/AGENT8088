@@ -14700,7 +14700,7 @@ def _tool_arg_parse_error(name: str, raw: str) -> str:
 # 'url'", "sandboxed execution requires 'code'"). Matching only the first meant
 # the search loop — eight identical argument-less calls — went uncorrected.
 _MISSING_ARG_RE = re.compile(
-    r"^Error: .*?(was called with no arguments|requires '\w+'|called with invalid arguments)")
+    r"^Error: .*?(was called with no arguments|was called without '\w+'|requires '\w+'|called with invalid arguments)")
 
 
 def _is_missing_argument_error(result: str) -> bool:
@@ -14745,7 +14745,17 @@ def _is_parse_error_result(result: str) -> bool:
     return (result or "").lstrip().startswith("Error: could not parse the arguments for ")
 
 
-def _tool_arg_missing_error(name: str, missing: str) -> str:
+def _received_args_phrase(args) -> str:
+    """What a call did send, by name and size ("content (1606 characters)"), or "" when nothing came."""
+    parts = []
+    for key, value in (args or {}).items():
+        if str(key).startswith("__"):
+            continue
+        parts.append(f"{key} ({len(value)} characters)" if isinstance(value, str) and len(value) > 40 else str(key))
+    return ", ".join(parts[:4])
+
+
+def _tool_arg_missing_error(name: str, missing: str, args=None) -> str:
     """Message for a call whose argument block never arrived at all.
 
     The mirror of _tool_arg_parse_error, and it needs the same care for the
@@ -14754,6 +14764,12 @@ def _tool_arg_missing_error(name: str, missing: str) -> str:
     block entirely re-sent the identical shape rather than adding one. Name the
     block that is missing, and show one it can copy.
     """
+    received = _received_args_phrase(args)
+    if received:
+        # Say what arrived: "no arguments" is false here, and a model told so doubts that the file it wrote was read.
+        return (f"Error: '{name}' was called without '{missing}'; it did send {received}. Send the whole call again "
+                f"with '{missing}' in the ✿ARGS✿ block, e.g. "
+                f'✿ARGS✿: {json.dumps({missing: "..."})}')
     return (f"Error: '{name}' was called with no arguments. Send an ✿ARGS✿ "
             f"block containing '{missing}', e.g. "
             f'✿ARGS✿: {json.dumps({missing: "..."})}')
@@ -16108,7 +16124,7 @@ def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) ->
     if mode == "read_text":
         raw_path = _tool_path(spec, args)
         if not raw_path:
-            return _tool_arg_missing_error(name, spec.get("path_arg", "filename"))
+            return _tool_arg_missing_error(name, spec.get("path_arg", "filename"), args)
         if isinstance(raw_path, str) and re.match(r"^(?:[a-z][a-z0-9+.-]*:)?//", raw_path, re.IGNORECASE):
             return efficiency.tool_error(
                 "invalid_input",
@@ -16289,7 +16305,7 @@ def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) ->
         command = "write_file"
         write_path = _tool_path(spec, args)
         if not write_path:
-            return _tool_arg_missing_error(name, spec.get("path_arg") or "filename")
+            return _tool_arg_missing_error(name, spec.get("path_arg") or "filename", args)
         try:
             if name in _TRANSFER_TOOLS:
                 if not str(args.get("source") or "").strip():
@@ -23117,6 +23133,11 @@ def _auto_qa_step(trajectory):
 # finish instead of the same demand. The wording of the first reminder and of the second is as before. Off by default.
 CONCRETE_REPEAT_REMINDER = str(APP_CONFIG.get("concrete_repeat_reminder", "0")).strip().lower() in ("1", "true", "yes", "on")
 
+# How many times the "these parts of the request do not show up in your files" reminder may be sent for the same list of parts. The match is
+# on words, so a part the files do cover in other words (or a sentence of the request that is not a feature) comes back again and again and
+# each time costs a whole-file rewrite. 0 (the default) keeps asking as long as the shared budget allows.
+SUBGOAL_REMINDER_CAP = max(0, _config_int("subgoal_reminder_cap", 0))
+
 def _completion_nudge_text(trajectory, nudge) -> tuple[str, bool]:
     """The text to send for a completion check, and whether it repeats the last one.
 
@@ -23212,7 +23233,11 @@ def _next_completion_nudge(budget, trajectory, *, reply: str, request: str, dept
                 roots=[PROJECT_ROOT, Path.cwd()])
             trajectory.mark_subgoals(open_items)
             if open_items:
-                nudge = completion_checks.subgoals_nudge(open_items, evidence=evidence is not None)
+                asked = trajectory.data.setdefault("subgoal_asks", {})
+                same_list = "|".join(open_items)
+                if not SUBGOAL_REMINDER_CAP or int(asked.get(same_list) or 0) < SUBGOAL_REMINDER_CAP:
+                    asked[same_list] = int(asked.get(same_list) or 0) + 1
+                    nudge = completion_checks.subgoals_nudge(open_items, evidence=evidence is not None)
     if nudge is None and depth == 0:
         nudge = _auto_qa_step(trajectory)
     if nudge is None and trajectory.request_verification():

@@ -115,8 +115,18 @@ def test_mcp_tools_are_not_checked_here(engine):
 
 def test_a_missing_path_uses_the_shared_missing_argument_message(run, engine):
     result = run("write_file", content="x")
-    assert "was called with no arguments" in result and "'filename'" in result
+    assert "was called without 'filename'" in result and "content" in result
     assert "requires a file path" not in result
+
+
+def test_a_missing_path_names_how_much_content_arrived(run, engine):
+    result = run("write_file", content="<html>" * 100)
+    assert "was called without 'filename'" in result and "content (600 characters)" in result
+    assert engine._is_missing_argument_error(result)
+
+
+def test_a_call_with_nothing_still_says_no_arguments(engine):
+    assert "was called with no arguments" in engine._tool_arg_missing_error("write_file", "filename", {})
 
 
 def test_the_loop_corrects_an_invented_argument_and_retries(engine, monkeypatch, tmp_path):

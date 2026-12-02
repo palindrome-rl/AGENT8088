@@ -114,3 +114,12 @@ def test_agent_loop_passes_actual_check_targets_to_the_tracker(engine, monkeypat
                      max_turns=8, tools_def=[], allowed_tools={'check_app'},
                      memory_capture=False, on_trajectory_state=seen.append)
     assert seen[-1]['check_failing'] is not same
+
+
+@pytest.mark.parametrize("sibling,settled", [("site/index.html", True), ("other/index.html", False)])
+def test_a_page_pass_settles_a_failed_check_of_its_folder(engine, state, sibling, settled):
+    # check_app pointed at a folder, then the harness's own smoke test passes the page inside it.
+    _check_app(engine, state, FAILED, path="site")
+    assert state.check_failing()
+    state.record_smoke(sibling, "index.html: smoke test passed", False, passed=True)
+    assert state.check_failing() is (not settled)
