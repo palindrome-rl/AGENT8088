@@ -23117,6 +23117,11 @@ def _auto_qa_step(trajectory):
 # finish instead of the same demand. The wording of the first reminder and of the second is as before. Off by default.
 CONCRETE_REPEAT_REMINDER = str(APP_CONFIG.get("concrete_repeat_reminder", "0")).strip().lower() in ("1", "true", "yes", "on")
 
+# How many times the "these parts of the request do not show up in your files" reminder may be sent for the same list of parts. The match is
+# on words, so a part the files do cover in other words (or a sentence of the request that is not a feature) comes back again and again and
+# each time costs a whole-file rewrite. 0 (the default) keeps asking as long as the shared budget allows.
+SUBGOAL_REMINDER_CAP = max(0, _config_int("subgoal_reminder_cap", 0))
+
 def _completion_nudge_text(trajectory, nudge) -> tuple[str, bool]:
     """The text to send for a completion check, and whether it repeats the last one.
 
@@ -23212,7 +23217,11 @@ def _next_completion_nudge(budget, trajectory, *, reply: str, request: str, dept
                 roots=[PROJECT_ROOT, Path.cwd()])
             trajectory.mark_subgoals(open_items)
             if open_items:
-                nudge = completion_checks.subgoals_nudge(open_items, evidence=evidence is not None)
+                asked = trajectory.data.setdefault("subgoal_asks", {})
+                same_list = "|".join(open_items)
+                if not SUBGOAL_REMINDER_CAP or int(asked.get(same_list) or 0) < SUBGOAL_REMINDER_CAP:
+                    asked[same_list] = int(asked.get(same_list) or 0) + 1
+                    nudge = completion_checks.subgoals_nudge(open_items, evidence=evidence is not None)
     if nudge is None and depth == 0:
         nudge = _auto_qa_step(trajectory)
     if nudge is None and trajectory.request_verification():
