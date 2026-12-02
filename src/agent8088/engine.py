@@ -17079,6 +17079,18 @@ _INSTALL_HINTS = {
 }
 
 
+# ValueError texts the operating system and the path functions raise for a path, never for a tool argument as such.
+_ENVIRONMENT_VALUE_ERROR = re.compile(
+    r"embedded null (?:character|byte)|\b(?:l?stat|open|chdir|scandir|listdir|access|readlink|realpath|mkdir)\b.*"
+    r"\bpath\b|path (?:too long|is too long)|filename too long|path (?:contains|has) (?:invalid|illegal)|"
+    r"invalid (?:path|filename|file name)", re.IGNORECASE)
+
+
+def _is_environment_value_error(error: Exception) -> bool:
+    """A ValueError raised by the operating system on a path, not by checking the model's arguments."""
+    return isinstance(error, ValueError) and bool(_ENVIRONMENT_VALUE_ERROR.search(str(error)))
+
+
 def _not_found_tool_error(error: FileNotFoundError) -> str:
     """Name the missing file or program instead of "something was not found"."""
     missing = getattr(error, "filename", None) or getattr(error, "filename2", None)
@@ -17477,8 +17489,17 @@ def exec_tool(name: str, arguments: str, depth: int = 0) -> str:
             'Choose an accessible path or another way to do this; ask the user only if this exact '
             'path is required. Do not bypass permissions.')
     except (ValueError, TypeError) as e:
-        result = efficiency.tool_error('invalid_input', str(e),
-            'Inspect the tool schema and correct the input; do not repeat unchanged arguments.', recoverable=True)
+        if _is_environment_value_error(e):
+            # The operating system refused a path the harness built (a NUL byte, an over-long or malformed path), not
+            # the model's arguments. Calling it invalid input told a small model in our tests its command was wrong,
+            # and it gave up on checking instead of trying another way.
+            _log.warning("environment error in tool %s", name, exc_info=True)
+            result = efficiency.tool_error('environment', str(e),
+                'This failed in the environment, not because of your arguments. Try another way to do or check this '
+                '(a different command or tool); if none works, say plainly that it could not be run.', recoverable=True)
+        else:
+            result = efficiency.tool_error('invalid_input', str(e),
+                'Inspect the tool schema and correct the input; do not repeat unchanged arguments.', recoverable=True)
     except (AgentInterrupted, TurnBudgetExceeded):
         raise  # ESC inside a tool (a sub-agent, a document run) ends the turn
     except Exception as e:
