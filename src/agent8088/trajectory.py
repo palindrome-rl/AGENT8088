@@ -1629,6 +1629,23 @@ class TrajectoryState:
         passing check after the change settles it again."""
         return [s["name"][len(SUBGOAL_PREFIX):] for s in self.subgoals() if s.get("status") not in ("done", "recheck")]
 
+    def next_item_line(self) -> str:
+        """One line naming the part of a multi-part request to work on next, or "".
+
+        The checklist lists every part, and small models in our tests still spread their turns across all of them or
+        stopped after the first. Naming one part keeps the focus that splitting the request into steps would give, at
+        the cost of one short line. The first part not yet addressed comes first; then a part waiting for a recheck."""
+        steps = self.subgoals()
+        if len(steps) < 2:
+            return ""
+        names = [str(step.get("name", ""))[len(SUBGOAL_PREFIX):] for step in steps]
+        for wanted in (lambda status: status not in ("done", "recheck"), lambda status: status == "recheck"):
+            for number, step in enumerate(steps, 1):
+                if wanted(step.get("status")):
+                    verb = "recheck " if step.get("status") == "recheck" else ""
+                    return f"Next: {verb}part {number} of {len(steps)}, {names[number - 1][:120]}."
+        return ""
+
     def recheck_subgoals(self) -> list[str]:
         """Parts that were settled by a run of the work before it changed again."""
         return [s["name"][len(SUBGOAL_PREFIX):] for s in self.subgoals() if s.get("status") == "recheck"]
@@ -2370,6 +2387,9 @@ class TrajectoryState:
             if self.data.get("workspace"):
                 lines.append("Workspace: use relative paths from the project workspace; shell tools are isolated.")
         lines.extend(self._ledger_lines())
+        focus = self.next_item_line()
+        if focus:
+            lines.append(focus)
         unresolved = self.unresolved_tools()
         if unresolved:
             lines.append("Unresolved tool work: " + ", ".join(unresolved) + ".")
