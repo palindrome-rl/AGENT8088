@@ -6402,6 +6402,41 @@ def _restore_root() -> Path:
     return _agent_data_dir() / "restore_points"
 
 
+def _restore_files(trajectory) -> tuple[list, tuple]:
+    """The files this run changed that still exist, with their stat, and a signature of that state."""
+    files = []
+    for raw in dict.fromkeys(trajectory.landed_paths()):
+        path = Path(raw)
+        if path.is_file():
+            files.append((path.resolve(), path.stat()))
+    return files, tuple((str(path), stat.st_size, stat.st_mtime_ns) for path, stat in files)
+
+
+def _restore_point_is_current(trajectory) -> bool:
+    """Whether the newest restore point already holds the changed files exactly as they are now."""
+    try:
+        files, signature = _restore_files(trajectory)
+        return bool(files) and signature == _restore_last_signature
+    except Exception:  # noqa: BLE001 -- a note about a copy must never stop the run
+        return False
+
+
+def _save_last_good_point(trajectory, *, trace=None, turn: int = 0) -> str:
+    """Keep the changed files as a restore point while a check passes on them, during the run.
+
+    A small model often reaches a working state and then rewrites it into a broken one. A point saved only when the run
+    ends as VERIFIED misses that state; this one is taken whenever the work is exercised or tested at its current state.
+    The same state is saved once. Returns the point's id, or ""."""
+    if trajectory is None or trajectory.assurance() not in ("tested", "exercised"):
+        return ""
+    point = _save_restore_point(trajectory, "CHECK PASSED")
+    if point:
+        trajectory.data["restore_point"] = point
+        if trace is not None:
+            trace.append({"turn": turn, "type": "restore_point", "id": point})
+    return point
+
+
 def _save_restore_point(trajectory, level: str) -> str:
     """Copy the files this run changed aside as a restore point; return its id, or "" when none was saved
     (off, nothing changed, the same state as the last point, too large, or an error). Never blocks the run."""
@@ -6409,14 +6444,9 @@ def _save_restore_point(trajectory, level: str) -> str:
     if not RESTORE_POINTS or DISPOSABLE_CONTAINER or eval_mode() or trajectory is None:
         return ""
     try:
-        files = []
-        for raw in dict.fromkeys(trajectory.landed_paths()):
-            path = Path(raw)
-            if path.is_file():
-                files.append((path.resolve(), path.stat()))
+        files, signature = _restore_files(trajectory)
         if not files:
             return ""
-        signature = tuple((str(path), stat.st_size, stat.st_mtime_ns) for path, stat in files)
         if signature == _restore_last_signature:
             return ""
         total = sum(stat.st_size for _, stat in files)
@@ -23725,8 +23755,14 @@ def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str
         if level and level != "NOT VERIFIED":
             # The other three levels lead the notes; the reply stays the first thing a reader sees.
             notes.append(f"Verdict: {level} ({why}).")
-            if level in ("VERIFIED", "PARTLY VERIFIED") and not read_only and _save_restore_point(trajectory, level):
+            if level in ("VERIFIED", "PARTLY VERIFIED") and not read_only and (
+                    _save_restore_point(trajectory, level) or _restore_point_is_current(trajectory)):
                 notes.append("A restore point of the changed files was saved; /restore lists it.")
+        if (level not in ("VERIFIED", "PARTLY VERIFIED") and not read_only
+                and trajectory.data.get("restore_point") and not _restore_point_is_current(trajectory)):
+            # The work passed a check earlier in the run and was changed after that: the state that passed is kept.
+            notes.append("An earlier state of the changed files passed a check and was kept as a restore point; "
+                         "/restore lists it.")
     assurance_line = _ASSURANCE_LINES.get(trajectory.assurance()) if trajectory is not None else None
     if assurance_line:
         notes.append(assurance_line)
@@ -25693,6 +25729,8 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
             if granted and trace is not None:
                 trace.append({"turn": turn, "type": "turn_extension",
                               "from": granted[0], "to": granted[1]})
+            if depth == 0:
+                _save_last_good_point(trajectory, trace=trace, turn=turn)
             if stall_watch is not None:
                 settled = (trajectory is not None and trajectory.mutation_count() > 0
                            and trajectory.data.get("verification") == "verified"
