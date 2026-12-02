@@ -502,6 +502,10 @@ def build_session_data(name, previous=None):
         "updated_at": now,
         "messages": S.messages,
         "trajectory_state": S.trajectory_state,
+        # A turn that is still running when the file is saved. A crash or a closed window leaves it true, and the
+        # next interactive start offers to resume (see _offer_resume_after_crash).
+        "turn_open": bool(getattr(S, "turn_open", False)),
+        "workspace": str(Path.cwd()),
         "hold": S.hold,
         "temperature": S.temperature,
         "max_turns": S.max_turns,
@@ -2517,6 +2521,7 @@ def do_chat(query):
     memory_stored = []
     A.memory_on_capture = memory_stored.extend
     S.turns_this_run = 0
+    S.turn_open = True
     if S.show_trace and S.trace_path:
         trace = _start_live_turn(query)
     else:
@@ -2712,6 +2717,7 @@ def do_chat(query):
         S.last_usage = {"seconds": elapsed, "tokens": tokens_ref[0], "interrupted": True}
         _record_trace(query, trace, elapsed, interrupted=True)
         _after_turn_plan_state()
+        S.turn_open = False   # stopped on purpose, not lost
         _save_session_safely()
         return
 
@@ -2734,6 +2740,7 @@ def do_chat(query):
         console.print(Panel(Text(json.dumps(_trace_for_display(trace), indent=2)), title="[#237dd7]trace[/#237dd7]",
                             box=box.MINIMAL, border_style="#0077B6"))
     _after_turn_plan_state()
+    S.turn_open = False
     _save_session_safely()
 
 
@@ -10534,8 +10541,59 @@ def _run_repl_command(handler, rest, name=""):
         console.print(f"[red]error:[/red] {e}")
 
 
+RESUME_OFFER_MAX_AGE = 3 * 24 * 3600   # a run stopped longer ago than this is not offered
+RESUME_OFFER_SCAN = 30                 # newest session files looked at
+
+
+def _interrupted_session():
+    """The newest saved session in this folder whose last turn never finished (a crash or a closed window), not yet
+    offered, as (path, data), or None. Only the newest few files are read, and any that cannot be read are skipped."""
+    try:
+        files = sorted(SESSIONS_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:RESUME_OFFER_SCAN]
+    except OSError:
+        return None
+    here = str(Path.cwd())
+    for path in files:
+        try:
+            if time.time() - path.stat().st_mtime > RESUME_OFFER_MAX_AGE:
+                return None
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get("workspace") != here:
+            continue
+        if data.get("turn_open") and not data.get("resume_offered") and data.get("name") != S.name:
+            return path, data
+        return None   # the newest session for this folder finished or was already offered
+    return None
+
+
+def _offer_resume_after_crash():
+    """Say once, at start, that the last run here stopped partway, and how to pick it up. Never resumes by itself."""
+    found = _interrupted_session()
+    if not found:
+        return
+    path, data = found
+    name = str(data.get("name") or path.stem)
+    steps = [step for step in ((data.get("trajectory_state") or {}).get("checklist") or [])
+             if isinstance(step, dict) and str(step.get("name", "")).startswith("Part: ")]
+    done = sum(1 for step in steps if step.get("status") == "done")
+    progress = f", {done} of {len(steps)} parts done" if len(steps) >= 2 else ""
+    console.print(f"[yellow]The last run in this folder stopped partway (session {name}{progress}). "
+                  f"Type /resume {name} to continue it.[/yellow]")
+    try:
+        data["resume_offered"] = True
+        save_session_file(path, data)
+    except Exception:  # noqa: BLE001 -- the offer is a convenience; it must never stop the start
+        pass
+
+
 def _repl_loop():
     S.autosave = True
+    try:
+        _offer_resume_after_crash()
+    except Exception:  # noqa: BLE001 -- the offer is a convenience; it must never stop the start
+        pass
     try:
         _repl_turns()
     finally:
