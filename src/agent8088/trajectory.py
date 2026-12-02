@@ -1064,6 +1064,16 @@ def _file_key(path: str) -> str:
     return key.lower() if os.name == "nt" or (len(key) > 1 and key[1] == ":") else key
 
 
+def _check_covers(checked: str, path: str) -> bool:
+    """Whether a check of `checked` (a page, a script, or the folder a page sits in) is a check of the file `path`.
+
+    check_app can be pointed at a folder; the page inside is then what it loaded, so a later pass on that page settles it."""
+    first, second = _file_key(checked), _file_key(path)
+    if first == second:
+        return True
+    return not PurePath(first).suffix and second.startswith(first.rstrip("/") + "/")
+
+
 def _blank(goal: str = "", workspace: str = "") -> dict:
     return {
         "version": VERSION,
@@ -1821,7 +1831,7 @@ class TrajectoryState:
             failure = str(self.data.get("failing_check") or "")
             match = re.match(r"^check_app -> (.+?): smoke test FAILED\b", failure)
             failed_path = self.data.get("failing_check_app_path") or (match.group(1) if match else "")
-            same = (_file_key(failed_path) == _file_key(path)
+            same = (_check_covers(failed_path, path)
                     or (failed_path == PurePath(path).name))
             if self.data.get("check_failing") and failed_path and same:
                 self.data["check_failing"] = False
@@ -2104,7 +2114,7 @@ class TrajectoryState:
         text = str(result or "")
         passed = re.match(r"^\s*(.+?): smoke test passed\b", text)
         if (self.data.get("check_failing") and failed_path and "smoke test FAILED" not in text
-                and passed and _file_key(path or passed.group(1)) == _file_key(failed_path)):
+                and passed and _check_covers(failed_path, path or passed.group(1))):
             self.data["check_failing"] = False
             self.data["failing_check"] = ""
             self.data["failing_check_app_path"] = ""
