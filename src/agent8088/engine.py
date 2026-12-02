@@ -8424,8 +8424,9 @@ def _shell_missing_program_note(result: str) -> str:
         return result
     names = ", ".join(f"'{p}'" for p in programs)
     verb = "is" if len(programs) == 1 else "are"
+    alternatives = "".join(_program_alternative(p) for p in programs)
     return (f"{text}\n[note: {names} {verb} not installed where this command ran "
-            "(the shell reported 'command not found'); install it or use another tool]")
+            f"(the shell reported 'command not found'); install it or use another tool.{alternatives}]")
 
 
 def _missing_binary_hint(program: str, result: str) -> str:
@@ -17182,6 +17183,83 @@ _INSTALL_HINTS = {
     "docker": "install Docker Desktop or Docker Engine (https://docs.docker.com/get-docker/)",
 }
 
+# What usually does the same job when a common program is missing. A failure that names the valid alternative is acted on
+# far more often by a small model than one that only says what failed.
+_PROGRAM_ALTERNATIVES = {
+    "python": "python3", "py": "python3", "pip": "python3 -m pip", "pip3": "python3 -m pip",
+    "nodejs": "node", "xxd": "od -A x -t x1z <file>", "hexdump": "od -A x -t x1z <file>",
+    "wget": "curl -L -o <file> <url>", "tree": "find . -maxdepth 3",
+    "jq": "python3 with the json module", "ifconfig": "ip addr",
+    "http-server": "python3 -m http.server", "live-server": "python3 -m http.server",
+    "serve": "python3 -m http.server",
+    "open": "screenshot_page for a page or view_image for a picture (there is no display here)",
+    "xdg-open": "screenshot_page for a page or view_image for a picture (there is no display here)",
+    "start": "screenshot_page for a page or view_image for a picture (there is no display here)",
+    "explorer": "screenshot_page for a page or view_image for a picture (there is no display here)",
+}
+_SIMILAR_SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache"})
+_SIMILAR_SCAN_CAP = 3000
+
+
+def _program_alternative(program: str) -> str:
+    """' Try <alternative> instead.' for a common missing program, else ''."""
+    stem = str(program or "").strip().lower()
+    stem = stem[:-4] if stem.endswith(".exe") else stem
+    alternative = _PROGRAM_ALTERNATIVES.get(stem)
+    return f" Try {alternative} instead." if alternative else ""
+
+
+def _similar_paths(missing, limit: int = 3) -> list[str]:
+    """Existing files whose name is close to a path that was not found, inside the project only.
+
+    Siblings with a close name come first, then files of the same name elsewhere in the project (a bounded walk).
+    Blocked paths are never named. Shown relative to the project when they are inside it."""
+    import difflib
+    try:
+        target = Path(str(missing))
+        name = target.name
+        if not name:
+            return []
+        roots = [root for root in (PROJECT_ROOT, ARTIFACTS_ROOT) if _is_dir(root)]
+
+        def inside(path: Path) -> bool:
+            return any(path == root or root in path.parents for root in roots)
+
+        found: list[Path] = []
+        folder = target.parent
+        if _is_dir(folder) and inside(folder.resolve()):
+            names = []
+            for number, entry in enumerate(os.scandir(folder)):
+                if number >= 500:
+                    break
+                names.append(entry.name)
+            found += [folder / close for close in difflib.get_close_matches(name, names, n=limit, cutoff=0.6)]
+        if len(found) < limit and roots:
+            seen = 0
+            wanted = name.lower()
+            for base, dirs, files in os.walk(roots[0]):
+                dirs[:] = [d for d in dirs if d not in _SIMILAR_SKIP_DIRS and not d.startswith(".")]
+                depth = len(Path(base).relative_to(roots[0]).parts)
+                if depth >= 4:
+                    dirs[:] = []
+                seen += len(files) + len(dirs)
+                found += [Path(base) / f for f in files if f.lower() == wanted]
+                if seen > _SIMILAR_SCAN_CAP or len(found) >= limit:
+                    break
+        shown = []
+        for path in dict.fromkeys(found):
+            if _check_path_zone(path) == "blocked" or path.resolve() == target.resolve():
+                continue
+            try:
+                shown.append(str(path.resolve().relative_to(PROJECT_ROOT)))
+            except ValueError:
+                shown.append(str(path))
+            if len(shown) >= limit:
+                break
+        return shown
+    except Exception:  # noqa: BLE001 -- a hint must never replace the error it adds to
+        return []
+
 
 # ValueError texts the operating system and the path functions raise for a path, never for a tool argument as such.
 _ENVIRONMENT_VALUE_ERROR = re.compile(
@@ -17218,8 +17296,13 @@ def _not_found_tool_error(error: FileNotFoundError) -> str:
         action = (f"`{stem}` is not installed or not on PATH. Do the job another way with the tools you "
                   f"have if you can; otherwise tell the user ({hint}). Do not try to install it yourself."
                   if hint else f"`{stem}` is not installed or not on PATH. Use another tool, or tell the user it is missing.")
-        return efficiency.tool_error('not_found', f'Program not found: {stem}', action, recoverable=True)
-    return efficiency.tool_error('not_found', f'File not found: {missing}',
+        return efficiency.tool_error('not_found', f'Program not found: {stem}.{_program_alternative(stem)}',
+                                     action, recoverable=True)
+    similar = _similar_paths(missing)
+    message = f'File not found: {missing}'
+    if similar:
+        message += ". Files with a similar name: " + ", ".join(similar)
+    return efficiency.tool_error('not_found', message,
         'Check the path (list the directory first), correct the arguments, then retry.', recoverable=True)
 
 
