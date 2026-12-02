@@ -236,7 +236,7 @@ never does — and a recalled memory can never authorise a tool call.
 | Key | Default | Purpose |
 |---|---|---|
 | `max_read_bytes` | `2 MB` | Cap on a single file read. |
-| `tool_result_max_chars` | `3000` | Characters of one tool result shown to the model. The rest stays reachable with `read_content`. |
+| `tool_result_max_chars` | `3000` | Characters of one tool result shown to the model. The rest stays reachable with `read_content`. When this is not set and the model's context window is above 32K tokens, about one tenth of the window in characters is shown instead, at most 12,000 (6,553 at 64K). Setting it fixes the number. |
 | `read_content_window_chars` | `2400` | Characters `read_content` returns per call. |
 | `reuse_known_verdicts` | `1` | Reuse a recorded check or test result while nothing has changed since it ran. `0` always reruns. |
 | `max_http_bytes` | `5 MB` | Cap on an HTTP response. |
