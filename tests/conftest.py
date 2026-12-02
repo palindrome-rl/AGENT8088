@@ -24,6 +24,9 @@ def _load_engine():
     # Tests that overwrite files must not drop backups in the developer's real data
     # directory; the backup tests switch this back on and point it at a tmp path.
     mod.FILE_BACKUPS = False
+    # Likewise restore points: a test run that ends a run VERIFIED must not save one in the real data directory.
+    # The restore-point tests switch this back on with a tmp data directory.
+    mod.RESTORE_POINTS = False
     # Never start an egress proxy or clear Docker containers on the developer's
     # Docker from an ordinary test: a test of a command path that reaches Docker
     # gets no network instead. The opt-in attack tests use the real proxy.

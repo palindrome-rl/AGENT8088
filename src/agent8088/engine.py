@@ -5473,7 +5473,9 @@ def _ground_execute_shell_description(specs: dict) -> None:
                   "where the shell is cmd" if wsl else "a POSIX shell (bash/sh)")
     check_cmd = "where <name>" if sys.platform == "win32" and not wsl else "command -v <name>"
     if wsl:
-        python_hint = "If you need Python, use `python3` (or `python`); `pip install` installs for the user. "
+        python_hint = ("If you need Python, use `python3` (or `python`); `pip install` installs for the user. "
+                       "The sandbox has no display and no tkinter, so a GUI program cannot open a window here: test "
+                       "its logic through functions you can call without a window, or say it could not be run. ")
     elif DISPOSABLE_CONTAINER:
         # In a task container the graders use the system interpreter, and
         # sys.executable is agent8088's private venv: advertising it sent
@@ -6370,6 +6372,95 @@ def _backup_original(target: Path) -> str:
     except Exception as exc:  # noqa: BLE001 -- a backup must never stop the write it protects
         _log.debug("file backup failed for %s: %s", target, exc)
         return ""
+
+
+# --- Restore points at the last verified state -----------------------------------------
+# When a run ends VERIFIED or PARTLY VERIFIED, the files it changed are copied to
+# <data dir>/restore_points/<id>/ with a manifest. A later run that breaks them can be
+# undone by a person with /restore; nothing is ever restored automatically. The backups
+# above keep a file's original; a restore point keeps the last state that checked out.
+RESTORE_POINTS = str(APP_CONFIG.get("restore_points", "1")).strip().lower() in ("1", "true", "yes", "on")
+RESTORE_POINT_KEEP = max(1, _config_int("restore_point_keep", 10))
+RESTORE_POINT_MAX_BYTES = max(0, _config_int("restore_point_max_mb", 50)) * 1024 * 1024
+_restore_last_signature: tuple = ()
+
+
+def _restore_root() -> Path:
+    return _agent_data_dir() / "restore_points"
+
+
+def _save_restore_point(trajectory, level: str) -> str:
+    """Copy the files this run changed aside as a restore point; return its id, or "" when none was saved
+    (off, nothing changed, the same state as the last point, too large, or an error). Never blocks the run."""
+    global _restore_last_signature
+    if not RESTORE_POINTS or DISPOSABLE_CONTAINER or eval_mode() or trajectory is None:
+        return ""
+    try:
+        files = []
+        for raw in dict.fromkeys(trajectory.landed_paths()):
+            path = Path(raw)
+            if path.is_file():
+                files.append((path.resolve(), path.stat()))
+        if not files:
+            return ""
+        signature = tuple((str(path), stat.st_size, stat.st_mtime_ns) for path, stat in files)
+        if signature == _restore_last_signature:
+            return ""
+        total = sum(stat.st_size for _, stat in files)
+        if RESTORE_POINT_MAX_BYTES and total > RESTORE_POINT_MAX_BYTES:
+            _log.info("no restore point: %d bytes is over restore_point_max_mb", total)
+            return ""
+        point_id = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        folder = _restore_root() / point_id
+        folder.mkdir(parents=True, exist_ok=True)
+        entries = []
+        for number, (path, stat) in enumerate(files):
+            copy = folder / f"{number:03d}-{path.name}"
+            shutil.copy2(path, copy)
+            entries.append({"path": str(path), "copy": copy.name, "bytes": stat.st_size})
+        manifest = {"id": point_id, "created": datetime.now().isoformat(timespec="seconds"), "verdict": level,
+                    "workspace": str(PROJECT_ROOT), "goal": str(trajectory.data.get("goal") or "")[:200],
+                    "files": entries}
+        (folder / "manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
+        _restore_last_signature = signature
+        points = sorted((p for p in _restore_root().iterdir() if p.is_dir()), key=lambda p: p.name)
+        for old in points[:-RESTORE_POINT_KEEP]:
+            shutil.rmtree(old, ignore_errors=True)
+        return point_id
+    except Exception as exc:  # noqa: BLE001 -- a restore point must never stop the run
+        _log.debug("restore point failed: %s", exc)
+        return ""
+
+
+def list_restore_points(workspace: str | None = None) -> list[dict]:
+    """Saved restore points, newest first; only those of `workspace` when it is given."""
+    points = []
+    root = _restore_root()
+    if not root.is_dir():
+        return points
+    for folder in sorted((p for p in root.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True):
+        try:
+            manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if workspace is None or manifest.get("workspace") == workspace:
+            points.append(manifest)
+    return points
+
+
+def restore_from_point(point_id: str) -> list[str]:
+    """Copy a restore point's files back to where they were. Returns the paths written. Only ever called after a
+    person confirmed it."""
+    folder = _restore_root() / point_id
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    written = []
+    for entry in manifest.get("files", []):
+        target = Path(entry["path"])
+        _backup_original(target)   # the current version is kept too, so a restore can itself be undone
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(folder / entry["copy"], target)
+        written.append(str(target))
+    return written
 
 
 AGENTS_DIR = Path(APP_CONFIG.get("agents_dir", str(APP_DIR / "agents"))).expanduser()
@@ -17079,6 +17170,18 @@ _INSTALL_HINTS = {
 }
 
 
+# ValueError texts the operating system and the path functions raise for a path, never for a tool argument as such.
+_ENVIRONMENT_VALUE_ERROR = re.compile(
+    r"embedded null (?:character|byte)|\b(?:l?stat|open|chdir|scandir|listdir|access|readlink|realpath|mkdir)\b.*"
+    r"\bpath\b|path (?:too long|is too long)|filename too long|path (?:contains|has) (?:invalid|illegal)|"
+    r"invalid (?:path|filename|file name)", re.IGNORECASE)
+
+
+def _is_environment_value_error(error: Exception) -> bool:
+    """A ValueError raised by the operating system on a path, not by checking the model's arguments."""
+    return isinstance(error, ValueError) and bool(_ENVIRONMENT_VALUE_ERROR.search(str(error)))
+
+
 def _not_found_tool_error(error: FileNotFoundError) -> str:
     """Name the missing file or program instead of "something was not found"."""
     missing = getattr(error, "filename", None) or getattr(error, "filename2", None)
@@ -17477,8 +17580,17 @@ def exec_tool(name: str, arguments: str, depth: int = 0) -> str:
             'Choose an accessible path or another way to do this; ask the user only if this exact '
             'path is required. Do not bypass permissions.')
     except (ValueError, TypeError) as e:
-        result = efficiency.tool_error('invalid_input', str(e),
-            'Inspect the tool schema and correct the input; do not repeat unchanged arguments.', recoverable=True)
+        if _is_environment_value_error(e):
+            # The operating system refused a path the harness built (a NUL byte, an over-long or malformed path), not
+            # the model's arguments. Calling it invalid input told a small model in our tests its command was wrong,
+            # and it gave up on checking instead of trying another way.
+            _log.warning("environment error in tool %s", name, exc_info=True)
+            result = efficiency.tool_error('environment', str(e),
+                'This failed in the environment, not because of your arguments. Try another way to do or check this '
+                '(a different command or tool); if none works, say plainly that it could not be run.', recoverable=True)
+        else:
+            result = efficiency.tool_error('invalid_input', str(e),
+                'Inspect the tool schema and correct the input; do not repeat unchanged arguments.', recoverable=True)
     except (AgentInterrupted, TurnBudgetExceeded):
         raise  # ESC inside a tool (a sub-agent, a document run) ends the turn
     except Exception as e:
@@ -23575,6 +23687,8 @@ def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str
         if level and level != "NOT VERIFIED":
             # The other three levels lead the notes; the reply stays the first thing a reader sees.
             notes.append(f"Verdict: {level} ({why}).")
+            if level in ("VERIFIED", "PARTLY VERIFIED") and not read_only and _save_restore_point(trajectory, level):
+                notes.append("A restore point of the changed files was saved; /restore lists it.")
     assurance_line = _ASSURANCE_LINES.get(trajectory.assurance()) if trajectory is not None else None
     if assurance_line:
         notes.append(assurance_line)

@@ -389,6 +389,9 @@ is a plausible accident that the permission gate does not catch. Both default to
 | `file_backup_max_file_mb` | `10` | Largest single file that is backed up (larger files are skipped). |
 | `file_backup_max_mb` | `200` | Total backed up per session; past it, further backups are skipped. |
 | `file_backup_keep_days` | `14` | Backup sessions older than this are deleted (`0` keeps them all). |
+| `restore_points` | `1` | When a run ends VERIFIED or PARTLY VERIFIED, copy the files it changed to `<data dir>/restore_points/` with a manifest. `/restore` lists them and `/restore <number>` copies one back after you confirm, backing up the current files first. Nothing is restored automatically. `0` turns it off. |
+| `restore_point_keep` | `10` | Restore points kept; the oldest are deleted. |
+| `restore_point_max_mb` | `50` | A run whose changed files add up to more than this gets no restore point. |
 | `max_write_bytes` | `0` | Bytes a single write may contain. For a file written in parts, the bytes of all its parts this request. |
 
 Checked *before* the permission gate, so the refusal is not something a user can
