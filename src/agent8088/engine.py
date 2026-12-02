@@ -616,6 +616,12 @@ CHARS_PER_TOKEN = max(1.0, _config_float("chars_per_token", 4.0))
 # stays reachable through read_content). 3,000 by default; raise it to match
 # the output window another tool expects.
 TOOL_RESULT_MAX_CHARS = max(500, _config_int("tool_result_max_chars", 3000))
+# With no tool_result_max_chars set, a model with a window above 32K tokens sees more of each result: about one tenth of
+# the window in characters, at most TOOL_RESULT_VIEW_MAX_CHARS. A small model that sees only the first 3,000 characters
+# of a 20 KB file rarely pages through the rest; it edits blind or rewrites the whole file. 32K and below keep 3,000.
+TOOL_RESULT_VIEW_MAX_CHARS = 12_000
+_TOOL_RESULT_CHARS_SET = str(APP_CONFIG.get("tool_result_max_chars", "")).strip() != ""
+_result_view_window = 0  # the context window of the running turn, in tokens; 0 outside a run
 # Not clamped to CONTEXT_WINDOW here -- that constant is only the *global*
 # fallback context, not the active model's real one. _active_model_token_limits
 # already does min(completion, context) against each call's actual resolved
@@ -725,10 +731,12 @@ if COMPLETION_SMOKE_TEST not in ("off", "report", "enforce"):
 # caches prompts can only reuse a request that starts with the whole previous request, so it then re-reads the entire
 # conversation every turn. `history` says it once, when it changes, at the end of the newest tool result (and again every
 # task_state_refresh_turns turns while something is still open), so earlier messages and the system prompt never change.
-# At most task_state_max_notes notes per run. The one-shot nudges and the completion checks are not affected.
-TASK_STATE_DELIVERY = str(APP_CONFIG.get("task_state_delivery", "system")).strip().lower()
+# `history` is the default: a long run on a local server spends most of its time re-reading the prompt otherwise. Past
+# task_state_max_notes notes, a full note is still added whenever none is left in the conversation. The one-shot nudges
+# and the completion checks are not affected.
+TASK_STATE_DELIVERY = str(APP_CONFIG.get("task_state_delivery", "history")).strip().lower()
 if TASK_STATE_DELIVERY not in ("system", "history"):
-    TASK_STATE_DELIVERY = "system"
+    TASK_STATE_DELIVERY = "history"
 TASK_STATE_REFRESH_TURNS = max(1, _config_int("task_state_refresh_turns", 5))
 TASK_STATE_MAX_NOTES = max(1, _config_int("task_state_max_notes", 40))
 COMPLETION_SMOKE_TIMEOUT = max(5, _config_int("completion_smoke_timeout_seconds", 20))
@@ -6402,6 +6410,41 @@ def _restore_root() -> Path:
     return _agent_data_dir() / "restore_points"
 
 
+def _restore_files(trajectory) -> tuple[list, tuple]:
+    """The files this run changed that still exist, with their stat, and a signature of that state."""
+    files = []
+    for raw in dict.fromkeys(trajectory.landed_paths()):
+        path = Path(raw)
+        if path.is_file():
+            files.append((path.resolve(), path.stat()))
+    return files, tuple((str(path), stat.st_size, stat.st_mtime_ns) for path, stat in files)
+
+
+def _restore_point_is_current(trajectory) -> bool:
+    """Whether the newest restore point already holds the changed files exactly as they are now."""
+    try:
+        files, signature = _restore_files(trajectory)
+        return bool(files) and signature == _restore_last_signature
+    except Exception:  # noqa: BLE001 -- a note about a copy must never stop the run
+        return False
+
+
+def _save_last_good_point(trajectory, *, trace=None, turn: int = 0) -> str:
+    """Keep the changed files as a restore point while a check passes on them, during the run.
+
+    A small model often reaches a working state and then rewrites it into a broken one. A point saved only when the run
+    ends as VERIFIED misses that state; this one is taken whenever the work is exercised or tested at its current state.
+    The same state is saved once. Returns the point's id, or ""."""
+    if trajectory is None or trajectory.assurance() not in ("tested", "exercised"):
+        return ""
+    point = _save_restore_point(trajectory, "CHECK PASSED")
+    if point:
+        trajectory.data["restore_point"] = point
+        if trace is not None:
+            trace.append({"turn": turn, "type": "restore_point", "id": point})
+    return point
+
+
 def _save_restore_point(trajectory, level: str) -> str:
     """Copy the files this run changed aside as a restore point; return its id, or "" when none was saved
     (off, nothing changed, the same state as the last point, too large, or an error). Never blocks the run."""
@@ -6409,14 +6452,9 @@ def _save_restore_point(trajectory, level: str) -> str:
     if not RESTORE_POINTS or DISPOSABLE_CONTAINER or eval_mode() or trajectory is None:
         return ""
     try:
-        files = []
-        for raw in dict.fromkeys(trajectory.landed_paths()):
-            path = Path(raw)
-            if path.is_file():
-                files.append((path.resolve(), path.stat()))
+        files, signature = _restore_files(trajectory)
         if not files:
             return ""
-        signature = tuple((str(path), stat.st_size, stat.st_mtime_ns) for path, stat in files)
         if signature == _restore_last_signature:
             return ""
         total = sum(stat.st_size for _, stat in files)
@@ -8424,8 +8462,9 @@ def _shell_missing_program_note(result: str) -> str:
         return result
     names = ", ".join(f"'{p}'" for p in programs)
     verb = "is" if len(programs) == 1 else "are"
+    alternatives = "".join(_program_alternative(p) for p in programs)
     return (f"{text}\n[note: {names} {verb} not installed where this command ran "
-            "(the shell reported 'command not found'); install it or use another tool]")
+            f"(the shell reported 'command not found'); install it or use another tool.{alternatives}]")
 
 
 def _missing_binary_hint(program: str, result: str) -> str:
@@ -17182,6 +17221,83 @@ _INSTALL_HINTS = {
     "docker": "install Docker Desktop or Docker Engine (https://docs.docker.com/get-docker/)",
 }
 
+# What usually does the same job when a common program is missing. A failure that names the valid alternative is acted on
+# far more often by a small model than one that only says what failed.
+_PROGRAM_ALTERNATIVES = {
+    "python": "python3", "py": "python3", "pip": "python3 -m pip", "pip3": "python3 -m pip",
+    "nodejs": "node", "xxd": "od -A x -t x1z <file>", "hexdump": "od -A x -t x1z <file>",
+    "wget": "curl -L -o <file> <url>", "tree": "find . -maxdepth 3",
+    "jq": "python3 with the json module", "ifconfig": "ip addr",
+    "http-server": "python3 -m http.server", "live-server": "python3 -m http.server",
+    "serve": "python3 -m http.server",
+    "open": "screenshot_page for a page or view_image for a picture (there is no display here)",
+    "xdg-open": "screenshot_page for a page or view_image for a picture (there is no display here)",
+    "start": "screenshot_page for a page or view_image for a picture (there is no display here)",
+    "explorer": "screenshot_page for a page or view_image for a picture (there is no display here)",
+}
+_SIMILAR_SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache"})
+_SIMILAR_SCAN_CAP = 3000
+
+
+def _program_alternative(program: str) -> str:
+    """' Try <alternative> instead.' for a common missing program, else ''."""
+    stem = str(program or "").strip().lower()
+    stem = stem[:-4] if stem.endswith(".exe") else stem
+    alternative = _PROGRAM_ALTERNATIVES.get(stem)
+    return f" Try {alternative} instead." if alternative else ""
+
+
+def _similar_paths(missing, limit: int = 3) -> list[str]:
+    """Existing files whose name is close to a path that was not found, inside the project only.
+
+    Siblings with a close name come first, then files of the same name elsewhere in the project (a bounded walk).
+    Blocked paths are never named. Shown relative to the project when they are inside it."""
+    import difflib
+    try:
+        target = Path(str(missing))
+        name = target.name
+        if not name:
+            return []
+        roots = [root for root in (PROJECT_ROOT, ARTIFACTS_ROOT) if _is_dir(root)]
+
+        def inside(path: Path) -> bool:
+            return any(path == root or root in path.parents for root in roots)
+
+        found: list[Path] = []
+        folder = target.parent
+        if _is_dir(folder) and inside(folder.resolve()):
+            names = []
+            for number, entry in enumerate(os.scandir(folder)):
+                if number >= 500:
+                    break
+                names.append(entry.name)
+            found += [folder / close for close in difflib.get_close_matches(name, names, n=limit, cutoff=0.6)]
+        if len(found) < limit and roots:
+            seen = 0
+            wanted = name.lower()
+            for base, dirs, files in os.walk(roots[0]):
+                dirs[:] = [d for d in dirs if d not in _SIMILAR_SKIP_DIRS and not d.startswith(".")]
+                depth = len(Path(base).relative_to(roots[0]).parts)
+                if depth >= 4:
+                    dirs[:] = []
+                seen += len(files) + len(dirs)
+                found += [Path(base) / f for f in files if f.lower() == wanted]
+                if seen > _SIMILAR_SCAN_CAP or len(found) >= limit:
+                    break
+        shown = []
+        for path in dict.fromkeys(found):
+            if _check_path_zone(path) == "blocked" or path.resolve() == target.resolve():
+                continue
+            try:
+                shown.append(str(path.resolve().relative_to(PROJECT_ROOT)))
+            except ValueError:
+                shown.append(str(path))
+            if len(shown) >= limit:
+                break
+        return shown
+    except Exception:  # noqa: BLE001 -- a hint must never replace the error it adds to
+        return []
+
 
 # ValueError texts the operating system and the path functions raise for a path, never for a tool argument as such.
 _ENVIRONMENT_VALUE_ERROR = re.compile(
@@ -17218,8 +17334,13 @@ def _not_found_tool_error(error: FileNotFoundError) -> str:
         action = (f"`{stem}` is not installed or not on PATH. Do the job another way with the tools you "
                   f"have if you can; otherwise tell the user ({hint}). Do not try to install it yourself."
                   if hint else f"`{stem}` is not installed or not on PATH. Use another tool, or tell the user it is missing.")
-        return efficiency.tool_error('not_found', f'Program not found: {stem}', action, recoverable=True)
-    return efficiency.tool_error('not_found', f'File not found: {missing}',
+        return efficiency.tool_error('not_found', f'Program not found: {stem}.{_program_alternative(stem)}',
+                                     action, recoverable=True)
+    similar = _similar_paths(missing)
+    message = f'File not found: {missing}'
+    if similar:
+        message += ". Files with a similar name: " + ", ".join(similar)
+    return efficiency.tool_error('not_found', message,
         'Check the path (list the directory first), correct the arguments, then retry.', recoverable=True)
 
 
@@ -20483,7 +20604,8 @@ def run_agent(messages, *, budget=None, memory_identity=None, memory_run_id=None
     subagent is handed a delegated task rather than something a human said, so it
     neither recalls nor writes.
     """
-    global _active_budget
+    global _active_budget, _result_view_window
+    previous_view_window = _result_view_window
     if _active_budget is None:
         # MCP servers connect in the background at startup; their tools must be
         # registered before this turn's tool list is built.
@@ -20660,6 +20782,7 @@ def run_agent(messages, *, budget=None, memory_identity=None, memory_run_id=None
                                      source_channel=memory_source_channel,
                                      in_background=memory_background)
         _active_budget = previous
+        _result_view_window = previous_view_window
         _document_progress, _document_interrupt, _document_root = old_document_hooks
 
 
@@ -20950,7 +21073,8 @@ class _TaskStateNotes:
     The note is added to the end of the newest tool result *before* that result is first sent, and the message is not touched
     again, so every earlier message stays exactly as the server saw it. A note is added when the state changed, when no note
     is left in the conversation (the first one, or after a compaction dropped them), and every `refresh` turns while
-    something is still open. Never to a message the person wrote, and never beyond `limit` notes."""
+    something is still open. Never to a message the person wrote. Past `limit` notes only a full note is added, and only when no
+    note is left in the conversation."""
 
     def __init__(self, refresh: int | None = None, limit: int | None = None):
         self.refresh = TASK_STATE_REFRESH_TURNS if refresh is None else max(1, int(refresh))
@@ -20983,7 +21107,9 @@ class _TaskStateNotes:
         changed = signature != self.signature
         refresh_due = (present and not changed and trajectory.has_open_attention()
                        and self.turns_since >= self.refresh)
-        if not (changed or refresh_due or not present) or self.sent >= self.limit:
+        # The cap limits the change and repeat notes. When no note is left in the conversation (the first one, or after a
+        # compaction dropped them) a full note is always added, so a long run never goes on without its task state.
+        if not (changed or refresh_due or not present) or (present and self.sent >= self.limit):
             return False
         last = messages[-1]
         content = last.get("content")
@@ -21122,6 +21248,40 @@ _IMAGE_REMOVED_NOTE = ("[The image that came with this message was removed from 
                        "to save space; only the most recent images are kept.]")
 _IMAGE_WITHHELD_NOTE = ("[The image was not attached: this model has no image input. "
                         "Rely on the text above, or check the file another way.]")
+_IMAGE_UNREADABLE_NOTE = ("[The image that came with this message could not be read by the model server and was "
+                          "removed. Rely on the text that came with it, or make a new screenshot.]")
+# A server that takes images but could not read this one (a corrupt or truncated file, an unsupported encoding). Not a
+# limit and not "no image input": the model can still see, so only the image is dropped. One run in our tests ended with no
+# answer on "the image could not be read".
+_IMAGE_UNREADABLE_ERROR = re.compile(
+    r"(?:image|picture)\b[^.\n]{0,40}\b(?:could not|cannot|can't|couldn't|failed to|unable to) be "
+    r"(?:read|decoded|loaded|processed|opened)|cannot identify image file|"
+    r"(?:failed|unable) to (?:load|decode|read|process|open|parse) (?:the |an? )?(?:input )?image|"
+    r"invalid image|corrupt(?:ed)? image|image (?:data|file|bytes) (?:is|are) (?:invalid|corrupt)",
+    re.IGNORECASE)
+IMAGE_UNREADABLE_RETRIES = 2  # per run
+
+
+def _image_unreadable_error(error) -> bool:
+    return bool(_IMAGE_UNREADABLE_ERROR.search(str(error)))
+
+
+def _drop_newest_images(messages: list) -> int:
+    """Remove the image parts of the newest message that has any, leaving its text and a note. Returns how many."""
+    for message in reversed(messages):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        images = [part for part in content if isinstance(part, dict) and part.get("type") == "image_url"]
+        if not images:
+            continue
+        text = " ".join(str(part.get("text", "")) for part in content
+                        if isinstance(part, dict) and part.get("type") != "image_url").strip()
+        message["content"] = f"{text}\n{_IMAGE_UNREADABLE_NOTE}".strip()
+        return len(images)
+    return 0
+
+
 _model_vision_cache: dict = {}
 # Images per request a server accepts, learned from its refusal (vLLM's
 # --limit-mm-per-prompt answers "At most 1 image(s) may be provided in one
@@ -21352,6 +21512,21 @@ _STREAM_MODES = {"shell", "docker", "last_output", "browser"}
 _HEAD_FIRST_MODES = {"read_text"}
 
 
+def _set_result_view_window(tokens) -> None:
+    global _result_view_window
+    try:
+        _result_view_window = max(0, int(tokens or 0))
+    except (TypeError, ValueError):
+        _result_view_window = 0
+
+
+def _tool_result_limit() -> int:
+    """Characters of one tool result shown to the model: tool_result_max_chars when set, else scaled to the window."""
+    if _TOOL_RESULT_CHARS_SET or _result_view_window <= 32768:
+        return TOOL_RESULT_MAX_CHARS
+    return max(TOOL_RESULT_MAX_CHARS, min(TOOL_RESULT_VIEW_MAX_CHARS, _result_view_window // 10))
+
+
 def _tool_result_for_model(name: str, result: str) -> str:
     """Shape a tool result for the model without losing its verdict.
 
@@ -21390,7 +21565,7 @@ def _tool_result_for_model(name: str, result: str) -> str:
     elif _active_role == "subagent:auditor" and name in {"read_text", "last_output"}:
         limit = 12_000
     else:
-        limit = TOOL_RESULT_MAX_CHARS
+        limit = _tool_result_limit()
 
     mode = (TOOL_SPECS.get(name, {}).get("mode") or "").lower()
     streamed = mode in _STREAM_MODES
@@ -23725,8 +23900,14 @@ def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str
         if level and level != "NOT VERIFIED":
             # The other three levels lead the notes; the reply stays the first thing a reader sees.
             notes.append(f"Verdict: {level} ({why}).")
-            if level in ("VERIFIED", "PARTLY VERIFIED") and not read_only and _save_restore_point(trajectory, level):
+            if level in ("VERIFIED", "PARTLY VERIFIED") and not read_only and (
+                    _save_restore_point(trajectory, level) or _restore_point_is_current(trajectory)):
                 notes.append("A restore point of the changed files was saved; /restore lists it.")
+        if (level not in ("VERIFIED", "PARTLY VERIFIED") and not read_only
+                and trajectory.data.get("restore_point") and not _restore_point_is_current(trajectory)):
+            # The work passed a check earlier in the run and was changed after that: the state that passed is kept.
+            notes.append("An earlier state of the changed files passed a check and was kept as a restore point; "
+                         "/restore lists it.")
     assurance_line = _ASSURANCE_LINES.get(trajectory.assurance()) if trajectory is not None else None
     if assurance_line:
         notes.append(assurance_line)
@@ -23778,6 +23959,15 @@ def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str
         # The one level that goes above the reply: something is wrong, and a reader must see it first.
         return f"NOT VERIFIED: {why}. Details are in the notes at the end.\n\n" + answer
     return answer
+# Looking up the tools again and again is not work. In small-model tests a run spent its early requests on
+# describe_capabilities and describe_tool (with different arguments, so the repeat cache did not catch it) and then
+# answered in prose. After DISCOVERY_CALL_LIMIT such calls in a row with no working tool between them, the next one is
+# answered with a short pointer instead of the catalogue. 0 turns it off.
+_DISCOVERY_TOOLS = frozenset({"describe_capabilities", "describe_tool"})
+DISCOVERY_CALL_LIMIT = max(0, _config_int("discovery_call_limit", 3))
+_DISCOVERY_LIMIT_NOTE = ("Not looked up again: you already have the tool list and the tool descriptions, and looking "
+                         "them up again does not move the work. Call the tool that does the next step now (for "
+                         "example write_file, edit_file, read_text or execute_shell), or give your answer.")
 _REPEAT_OBSERVATIONS = frozenset({
     "cli_anything_status", "cli_anything_list", "cli_anything_search",
     "cli_anything_info", "cli_anything_skill",
@@ -23941,6 +24131,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
 
     overflow_recovery_used = False  # one shrink-and-retry per run, never a loop
     image_limit_recovery_used = False  # one "fewer images" retry per run, never a loop
+    image_unreadable_retries = 0  # an image the server could not read: dropped and retried, IMAGE_UNREADABLE_RETRIES a run
     if system_prompt is None:
         system_prompt = lambda: current_system_prompt() + render_task_skill_docs(
             messages, allowed_tools() if callable(allowed_tools) else allowed_tools)
@@ -23986,6 +24177,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
     post_check_told = False   # POST_CHECK_CAP_NUDGE sent; the next text reply is final
     post_check_held = 0       # quiet turns that brought new evidence and were not counted against the allowance
     rewrite_counts: dict = {}  # path -> whole-file overwrites this run
+    discovery_streak = 0  # describe_capabilities/describe_tool calls in a row with no working tool between them
     edit_check = _new_edit_check_reminder()
     state_notes = _TaskStateNotes()   # used only when task_state_delivery=history
     last_text_answer = ""     # the reply a finishing nudge sent back, for the backstop
@@ -24194,6 +24386,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                     routing.mark_cooldown(_auto_provider, _auto_model, 60)
                     _log.warning("auto routing could not open %s: %s", _auto_provider, exc)
         turn_context_window, turn_completion_limit = _active_model_token_limits(loop_provider, loop_model)
+        _set_result_view_window(turn_context_window)
         # Auto-compaction: fires against *this* turn's real context window so
         # it stays correct across mid-session model switches. Skips once the
         # history can't shrink below keep+2 so a run that's already tight
@@ -24381,6 +24574,28 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                                    False)
                 except Exception:  # noqa: BLE001 -- the resend matters more than the record
                     pass
+            if (response is None and image_limit is None and not rejected
+                    and image_unreadable_retries < IMAGE_UNREADABLE_RETRIES and _image_unreadable_error(e)):
+                # The server takes images but could not read this one. Drop only it and ask again; the model keeps
+                # its image input for the next screenshot.
+                removed = _drop_newest_images(messages)
+                if removed:
+                    image_unreadable_retries += 1
+                    if trace is not None:
+                        trace.append({"turn": turn, "type": "image_unreadable", "removed": removed})
+                    try:
+                        with spin("thinking..."):
+                            response = _create_completion_with_fallback(
+                                messages, round_tools_def, temperature=temperature,
+                                system_prompt=round_system_prompt, on_token=on_token,
+                                interrupt_check=interrupt_check, trace=trace, turn=turn,
+                                max_tokens=turn_max_tokens, client_override=loop_client,
+                                provider_override=loop_provider, model_override=loop_model,
+                                on_retry=_retry_notice, on_stream_reset=on_stream_reset)
+                    except (AgentInterrupted, TurnBudgetExceeded):
+                        raise
+                    except Exception as retry_error:  # noqa: BLE001 -- reported below like any model error
+                        response, e = None, retry_error
             if image_limit is not None:
                 # The server takes fewer images per request than the conversation
                 # holds. Remember its limit for this model, drop the oldest images
@@ -25203,6 +25418,22 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                 round_repeated = True
                 continue
 
+            if name in _DISCOVERY_TOOLS and "__parse_error__" not in args:
+                discovery_streak += 1
+                if DISCOVERY_CALL_LIMIT and discovery_streak > DISCOVERY_CALL_LIMIT:
+                    result = _DISCOVERY_LIMIT_NOTE
+                    tool_outputs.append(result)
+                    if on_result:
+                        on_result(name, result)
+                    if turn_tools is not None:
+                        turn_tools.append({"name": name, "arguments": args, "result": result, "blocked": True})
+                    messages.append({"role": "user", "content": f"{_TOOL_RESULT_PREFIX}{name}):\n{result}"})
+                    if trace is not None:
+                        trace.append({"turn": turn, "type": "discovery_limit", "streak": discovery_streak})
+                    continue
+            else:
+                discovery_streak = 0
+
             rewrite_note = ""
             if (name == "write_file" and MAX_FILE_REWRITES and "__parse_error__" not in args
                     and str(args.get("mode") or "overwrite").strip().lower() == "overwrite"
@@ -25693,6 +25924,8 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
             if granted and trace is not None:
                 trace.append({"turn": turn, "type": "turn_extension",
                               "from": granted[0], "to": granted[1]})
+            if depth == 0:
+                _save_last_good_point(trajectory, trace=trace, turn=turn)
             if stall_watch is not None:
                 settled = (trajectory is not None and trajectory.mutation_count() > 0
                            and trajectory.data.get("verification") == "verified"
