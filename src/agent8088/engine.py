@@ -22706,7 +22706,7 @@ def _smoke_test_step(trajectory, written: list, report_only: bool = False):
             "smoke",
             completion_checks.continue_text(
                 f"The smoke test of what you built failed:\n{detail}",
-                "Continue: fix these problems, then check again with check_app."),
+                "Continue: fix these problems, then check again with check_app." + completion_checks.steer_fix()),
             unmet="the smoke test failed: " + "; ".join(Path(r.target).name for r in failures))
     if unverified and not failures and COMPLETION_SMOKE_TEST == "enforce":
         # Starting these in a read-only copy told nothing either way. Ask once for the one
@@ -23262,6 +23262,11 @@ CONCRETE_REPEAT_REMINDER = str(APP_CONFIG.get("concrete_repeat_reminder", "0")).
 # on words, so a part the files do cover in other words (or a sentence of the request that is not a feature) comes back again and again and
 # each time costs a whole-file rewrite. 0 (the default) keeps asking as long as the shared budget allows.
 SUBGOAL_REMINDER_CAP = max(0, _config_int("subgoal_reminder_cap", 0))
+
+# The reminders that ask for a fix or a missing part also say to change only the part that needs it with edit_file, not to rewrite a long
+# file. On by default; edit_steering=0 leaves the reminders as they were.
+EDIT_STEERING = str(APP_CONFIG.get("edit_steering", "1")).strip().lower() in ("1", "true", "yes", "on")
+completion_checks.EDIT_STEERING = EDIT_STEERING
 
 def _completion_nudge_text(trajectory, nudge) -> tuple[str, bool]:
     """The text to send for a completion check, and whether it repeats the last one.

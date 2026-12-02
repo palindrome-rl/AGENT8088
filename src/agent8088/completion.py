@@ -1520,6 +1520,28 @@ def continue_text(problem: str, ask: str) -> str:
     return f"{problem} {ask}".strip()
 
 
+# A small model told to fix one line or add one part often answers by rewriting the whole file: 6-11 KB written again, and every
+# rewrite is a new chance to break something that worked. The fix and add reminders say to change only the part that needs it.
+# The engine sets this from the edit_steering setting.
+EDIT_STEERING = True
+
+
+def steer_fix() -> str:
+    """Appended to a reminder that asks for a fix: change the wrong lines, do not rewrite a long file."""
+    if not EDIT_STEERING:
+        return ""
+    return (" Change only the lines that are wrong with edit_file (read the file first for the exact text); "
+            "do not rewrite a long file.")
+
+
+def steer_add() -> str:
+    """Appended to a reminder that asks for a missing part: add it to the file there already is."""
+    if not EDIT_STEERING:
+        return ""
+    return (' Add each part to the existing file with edit_file or write_file mode="append"; '
+            "do not rewrite a long file.")
+
+
 UNFINISHED_ASK = (
     "Continue the task now and do not stop until the result works or you are blocked. "
     "If you are blocked, say exactly what is missing.")
@@ -1713,7 +1735,7 @@ def write_problems_nudge(problems: dict) -> Nudge:
     return Nudge("write_problem", continue_text(
         f"Files you wrote are still broken: {listed}.",
         "Continue: fix each one (write the missing file, or fix the line named with edit_file), then check the "
-        "result again. If one cannot be fixed, say so plainly."),
+        "result again. If one cannot be fixed, say so plainly." + steer_fix()),
         unmet=f"written files still broken: {listed}")
 
 
@@ -1731,11 +1753,11 @@ def subgoals_nudge(items: list[str], evidence: bool = False) -> Nudge:
         return Nudge("subgoals", continue_text(
             f"These parts of the request do not show up in anything you wrote: {listed}.",
             "Continue with those parts, or point to the file and function that already does each one. "
-            "If a part cannot be done, say so in your reply."),
+            "If a part cannot be done, say so in your reply." + steer_add()),
             unmet="parts of the request not found in the delivered files: " + "; ".join(items[:6]))
     return Nudge("subgoals", continue_text(
         f"Some parts of the request have not been addressed yet: {listed}.",
-        "Continue with those parts. When a part is done, or cannot be done, say so in your reply."),
+        "Continue with those parts. When a part is done, or cannot be done, say so in your reply." + steer_add()),
         unmet="parts of the request not addressed: " + "; ".join(items[:6]))
 
 
@@ -1756,7 +1778,7 @@ def failing_check_nudge(detail: str, reply: str = "") -> Nudge:
     return Nudge("failing_check", continue_text(
         f"{lead}{detail}.",
         "Fix the cause and run the check again. If it cannot be fixed, say plainly in your reply that it still "
-        "fails and why, instead of reporting the work as done."),
+        "fails and why, instead of reporting the work as done." + steer_fix()),
         unmet="the latest check failed: " + detail[:120])
 
 
