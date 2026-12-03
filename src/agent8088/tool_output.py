@@ -11,8 +11,10 @@ Three ideas, in the order they apply:
    redraws, a warning repeated four hundred times. Often this alone brings the
    output under budget, so no truncation happens at all.
 2. `clamp` keeps both ends when it must cut, giving most of the budget to the
-   tail, because that is where runners put their result. Top-down reads (a
-   source file) opt into `keep="head"` and behave as they always did.
+   tail, because that is where runners put their result. Up to five error
+   lines from the cut middle are shown beside the cut marker, with their line
+   numbers, inside the same budget. Top-down reads (a source file) opt into
+   `keep="head"` and behave as they always did.
 3. `detect_verdict` reads the result rather than inferring it, and answers
    "unknown" when it cannot. Head-and-tail is a good guess about where the
    answer lives; it is still a guess, and a guess is what caused the bug.
@@ -119,10 +121,71 @@ def clamp(text: str, limit: int, keep: str = "tail", head_share: float = 0.25,
 
     head_len = max(1, int(limit * head_share))
     tail_len = limit - head_len
+    # Error lines from the part that is about to be cut are shown beside the marker. A build or server log
+    # often reports its first, causing error in the middle, and a model is far likelier to act on an error it
+    # can see than to page back for one. Their room comes out of the kept text, so the budget still holds.
+    errors = elided_error_lines(text, head_len, len(text) - tail_len, room=limit // 4)
+    if errors:
+        # Shrinking both ends only widens the cut part, so every line picked is still inside it.
+        head_len = max(1, int((limit - len(errors)) * head_share))
+        tail_len = max(1, limit - len(errors) - head_len)
     head, tail = text[:head_len], text[-tail_len:]
     dropped = len(text) - head_len - tail_len
     marker = ELISION.format(dropped=dropped, hint=hint)
-    return f"{head}\n{marker}\n{tail}"
+    return f"{head}\n{marker}\n{errors}{tail}"
+
+
+# Lines that report a failure, as compilers, runtimes, package managers and test runners print them. Matched
+# per line, anchored where it can be, so a file named error_handler.py or a flag like -Werror is not a hit.
+_ERROR_LINE = re.compile(
+    r"^\s*(?:Traceback \(most recent call last\)"
+    r"|[\w.]*(?:Error|Exception)(?:\[\w+\])?:\s"
+    r"|(?:fatal )?error(?:\[\w+\])?\s*:"
+    r"|FAIL(?:ED)?\b|ERROR\b|ERR!|npm ERR!|panic:|Uncaught\b|Segmentation fault)"
+    r"|\berror\s+(?:TS|CS|C)\d+\s*:"
+    r"|:\d+(?::\d+)?:\s*(?:fatal )?error\b"
+    r"|\b(?:ENOENT|EADDRINUSE|EACCES|ECONNREFUSED)\b"
+    r"|\bcommand not found\b|\bNo such file or directory\b|\bPermission denied\b",
+    re.IGNORECASE)
+# Summary lines that name errors only to say there were none.
+_NO_ERRORS = re.compile(r"\b(?:0|no|zero)\s+(?:errors?|failures?|failed)\b|\berrors?\s*[:=]\s*0\b", re.IGNORECASE)
+MAX_ELIDED_ERROR_LINES = 5
+_ERROR_LINE_CHARS = 200
+_ELIDED_ERRORS_HEADING = "[error lines from the elided part]"
+
+
+def elided_error_lines(text: str, start: int, end: int, room: int) -> str:
+    """Up to five distinct error lines from text[start:end], with their line numbers, as a block that fits `room`.
+
+    Empty when the cut part reports no error, or when even one line would not fit. The first errors are kept,
+    because in a build or install log the first is usually the cause and the rest follow from it.
+    """
+    if end <= start or room <= len(_ELIDED_ERRORS_HEADING) + 20:
+        return ""
+    # Whole lines only: a line cut by the head or the tail is already partly visible there.
+    begin = text.find("\n", start - 1) + 1 if start > 0 else 0
+    picked, seen = [], set()
+    number = text.count("\n", 0, begin) + 1
+    position = begin
+    while position < end and len(picked) < MAX_ELIDED_ERROR_LINES:
+        stop = text.find("\n", position)
+        if stop == -1:
+            stop = len(text)
+        if stop > end:
+            break
+        line = text[position:stop].strip()
+        if line and _ERROR_LINE.search(line) and not _NO_ERRORS.search(line) and line not in seen:
+            seen.add(line)
+            shown = line if len(line) <= _ERROR_LINE_CHARS else line[:_ERROR_LINE_CHARS - 3] + "..."
+            picked.append(f"line {number}: {shown}")
+        position = stop + 1
+        number += 1
+    while picked:
+        block = _ELIDED_ERRORS_HEADING + "\n" + "\n".join(picked) + "\n"
+        if len(block) <= room:
+            return block
+        picked.pop()
+    return ""
 
 
 # ---------------------------------------------------------------------------
