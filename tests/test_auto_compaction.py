@@ -85,6 +85,9 @@ def test_agent_auto_compacts_before_the_next_completion(monkeypatch, engine):
     # counted with the turn (BUG_REPORT.md #11).
     budget = compact_calls[0].pop("budget")
     assert isinstance(budget, engine._TurnBudget)
+    # The run's trajectory goes along, so the summary keeps the checks' exact state.
+    assert "run_trajectory" in compact_calls[0]
+    compact_calls[0].pop("run_trajectory")
     assert compact_calls[0] == {
         "completion_client": selected_client,
         "provider_name": "provider-x",

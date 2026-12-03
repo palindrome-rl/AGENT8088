@@ -1358,6 +1358,8 @@ class TrajectoryState:
                 self._recheck_after_change()
         if operation["verdict"] == "passed":
             self.data["passed_checks"] = int(self.data.get("passed_checks") or 0) + 1
+            passed = (_command_core(command) if command else "") or operation["tool"]
+            self.data["last_passed_check"] = _text((display_filter or str)(" ".join(str(passed).split())))[:120]
             play_test = operation.get("tool") == "browser_test"
             if play_test:
                 self.data["play_tested_at"] = self.mutation_count()
@@ -2272,6 +2274,36 @@ class TrajectoryState:
     def repeated_failure(self) -> int:
         """How many times the latest failing check came back the same way after a change (0 when it is not failing)."""
         return int(self.data.get("same_failure_repeats") or 0) if self.check_failing() else 0
+
+    def compaction_facts(self, limit: int = 3) -> list:
+        """What the checks have established, as exact lines for a compaction summary.
+
+        A model-written summary keeps few of the details a long run keeps needing: which check is failing and how,
+        which fixes already missed, and how the work was last shown to pass. The controller knows these exactly.
+        Empty when no check has run."""
+        lines = []
+        if self.check_failing():
+            what = self.data.get("failing_what") or self.failing_check_detail()
+            error = self.data.get("failing_error") or ""
+            lines.append(f"Check failing now: {what}" + (f" -> {error}" if error else ""))
+            repeats = self.repeated_failure()
+            if repeats:
+                times = "once" if repeats == 1 else f"{repeats} times"
+                lines.append(f"It failed the same way after a change {times}: the fixes tried so far did not reach "
+                             "the cause.")
+        missed = [(key, entry) for key, entry in (self.data.get("failure_history") or {}).items()
+                  if int((entry or {}).get("repeats") or 0) > 0]
+        current = " ".join(_command_core(str(self.data.get("failing_command") or "")).split())[:120]
+        for key, entry in missed[-limit:]:
+            command, _, error = str(key).partition(" || ")
+            if self.check_failing() and current and command.strip() == current.strip():
+                continue   # the failing check, already described above
+            lines.append(f"Earlier fixes missed: {command.strip()[:100]}"
+                         + (f" -> {error.strip()[:100]}" if error.strip() else "")
+                         + f" (same failure after {entry['repeats'] + 1} attempts)")
+        if self.data.get("last_passed_check"):
+            lines.append(f"Last check that passed: {self.data['last_passed_check']}")
+        return lines
 
     def progress_summary(self) -> str:
         """What a run got done, from the controller's own records, for when the clock stops it before it answered."""
