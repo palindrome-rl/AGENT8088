@@ -7788,6 +7788,39 @@ def _turn_limit_reason(limit: int) -> str:
             "with /maxturns, or max_turns in config.txt")
 
 
+_TIMEOUT_AFTER_RE = re.compile(r"Command timed out after (\d+)s")
+
+
+def _timeout_seconds(value) -> int | None:
+    """A per-call timeout as whole seconds: 300, "300" and 300.0 all count. Anything else is None, and the
+    tool's default is used, as before."""
+    if isinstance(value, bool):
+        return None
+    try:
+        seconds = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return int(seconds) if seconds >= 1 and seconds == seconds and seconds != float("inf") else None
+
+
+def _shell_timeout_hint(result: str) -> str:
+    """One line after an execute_shell timeout, before the repeated-timeout note takes over.
+
+    The per-call timeout used to be named only after several timeouts in one turn; by then a model had often
+    restarted the command in the background and spent its turns polling a log. A command still at work can
+    instead be rerun with a longer limit, so the first timeout says so, and says when the limit is already
+    the most one command may take."""
+    match = _TIMEOUT_AFTER_RE.search(result or "")
+    if not match:
+        return ""
+    ceiling = _budget_capped_timeout(MAX_TOOL_TIMEOUT_SECONDS)
+    if int(match.group(1)) < ceiling:
+        return (f"\n{_HARNESS_PREFIX}If the command was still working rather than waiting for input, run it "
+                f"again with a larger timeout in seconds, up to {ceiling}.")
+    return (f"\n{_HARNESS_PREFIX}{ceiling}s is the most one command may run here. Narrow the command, or split "
+            "it into shorter steps.")
+
+
 def _timeout_note(result: str) -> str:
     if not _TIMEOUT_RE.search(result or "") or not _count_blocker("timeout"):
         return ""
@@ -14929,7 +14962,6 @@ _IGNORED_META_ARGS = frozenset(
 _PATH_ARG_ALIASES = ("filename", "file", "file_path", "filepath", "path")
 _TOLERATED_ARGS = {
     "spawn_subagent": {"type", "prompt", "instruction", "model"},
-    "execute_shell": {"timeout"},
     "present_plan": {"plan", "text", "steps"},
     "execute_plan": {"plan", "text", "steps"},
 }
@@ -15950,7 +15982,10 @@ def run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) -> 
     runs_commands = (TOOL_SPECS.get(name) or {}).get("mode") in ("shell", "docker")
     cwd_note = (_take_cwd_note(sandboxed=not (TOOL_SPECS.get(name) or {}).get("host"))
                 if runs_commands else "")
-    return result + cwd_note + (_take_blocker_note() or (_timeout_note(result) if runs_commands else ""))
+    note = _take_blocker_note() or (_timeout_note(result) if runs_commands else "")
+    if not note and name == "execute_shell":
+        note = _shell_timeout_hint(result)
+    return result + cwd_note + note
 
 
 def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) -> str:
@@ -15967,8 +16002,9 @@ def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) ->
         # without raising every command's default. Still capped below.
         requested = args["timeout"]
         args = {k: v for k, v in args.items() if k != "timeout"}  # caller's dict untouched
-        if str(requested).strip().isdigit():
-            _declared_timeout = int(str(requested).strip())
+        seconds = _timeout_seconds(requested)
+        if seconds is not None:
+            _declared_timeout = seconds
     timeout = _budget_capped_timeout(min(max(1, _declared_timeout), MAX_TOOL_TIMEOUT_SECONDS))
     if args.get("__parse_error__"):
         return _tool_arg_parse_error(name, str(args["__parse_error__"]))
