@@ -3,6 +3,7 @@
 A broken file found at the end of a run costs minutes per fix; found on the next turn, it costs one edit. After
 write_file or edit_file lands a file, its kind decides the check:
 
+- An empty Python, JSON, JavaScript, HTML, CSV or TSV file is named as empty (an empty __init__.py is normal).
 - Python and JSON are parsed.
 - JavaScript goes through `node --check`, which parses the file and runs none of it.
 - An HTML page's local src and href files must exist next to it (links to other sites, anchors, data: and mailto:
@@ -25,6 +26,8 @@ MAX_BYTES = 1_000_000
 NODE_TIMEOUT = 5
 _JS = (".js", ".mjs", ".cjs")
 _PAGE = (".html", ".htm")
+_DATA = (".csv", ".tsv")              # only checked for being empty
+_MAY_BE_EMPTY = {"__init__.py"}       # an empty package marker is normal
 _REF_RE = re.compile(r"""\b(?:src|href)\s*=\s*["']([^"'#][^"']*)["']""", re.IGNORECASE)
 _NOT_A_FILE = re.compile(r"^(?:[a-z][a-z0-9+.-]*:|//|/|\{|\$)", re.IGNORECASE)   # a scheme, protocol-relative, root, template
 
@@ -33,13 +36,18 @@ def check_file(path: Path, node: str | None) -> str:
     """One line describing what is wrong with the file, or ""."""
     path = Path(path)
     suffix = path.suffix.lower()
-    if suffix not in (".py", ".json", *_JS, *_PAGE):
+    if suffix not in (".py", ".json", *_JS, *_PAGE, *_DATA):
         return ""
     try:
         if path.stat().st_size > MAX_BYTES:
             return ""
         text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError):
+        return ""
+    # An empty file parses cleanly, so nothing else here would say that the content never arrived.
+    if not text.strip() and path.name.lower() not in _MAY_BE_EMPTY:
+        return "the file is empty"
+    if suffix in _DATA:
         return ""
     if suffix == ".py":
         try:
@@ -48,8 +56,6 @@ def check_file(path: Path, node: str | None) -> str:
             return f"line {exc.lineno}: {exc.msg}"
         return ""
     if suffix == ".json":
-        if not text.strip():
-            return "the file is empty"
         try:
             json.loads(text)
         except json.JSONDecodeError as exc:
