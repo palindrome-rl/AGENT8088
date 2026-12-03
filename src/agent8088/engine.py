@@ -26,7 +26,8 @@ from agent8088 import (app_check, backend_check, cli_anything, completion as com
                        documents, efficiency, local_models,
                        memory, patching, providers, render_check, routing, secret_scan, testing_support,
                        tool_output,
-                       trajectory, web_search, wsl_sandbox, npm_windows, write_checks)
+                       trajectory, web_search, wsl_sandbox, npm_windows, write_checks,
+                       quiet_failures)
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -15987,6 +15988,7 @@ def _budget_capped_timeout(timeout: int) -> int:
 
 def run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) -> str:
     _take_blocker_note()  # a refusal audited outside run_tool must not attach here
+    started = time.time()
     result = _run_tool(name, args, allow_plan, depth)
     if not isinstance(result, str) or result.startswith("ESCALATION_REQUEST"):
         return result
@@ -15999,7 +16001,29 @@ def run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) -> 
     note = _take_blocker_note() or (_timeout_note(result) if runs_commands else "")
     if not note and name == "execute_shell":
         note = _shell_timeout_hint(result, str((args or {}).get("command") or ""))
+    if not note and name in _QUIET_FAILURE_COMMAND_ARG:
+        note = _quiet_failure_note(str((args or {}).get(_QUIET_FAILURE_COMMAND_ARG[name]) or ""), result, started)
     return result + cwd_note + note
+
+
+# The argument that holds the command whose success may hide a failure, per tool.
+_QUIET_FAILURE_COMMAND_ARG = {"execute_shell": "command", "run_with_service": "check"}
+
+
+def _quiet_failure_note(command: str, result: str, started: float) -> str:
+    """One line when a command that succeeded hid a failure: a local request answered with an error page, or a file
+    its `>` redirect wrote is empty. "" otherwise, and "" whenever the check itself cannot run."""
+    try:
+        status = quiet_failures.http_error_page(command, result)
+        if status:
+            return quiet_failures.http_error_note(status)
+        folders = [folder for folder in dict.fromkeys((_choose_shell_cwd(), ARTIFACTS_ROOT)) if folder is not None]
+        # A second of slack: some file systems keep modification times to the second.
+        empty = quiet_failures.empty_outputs(command, result, folders, started - 1.0)
+        return quiet_failures.empty_output_note(empty) if empty else ""
+    except Exception as exc:  # noqa: BLE001 -- a note must never turn a finished command into an error
+        _log.debug("quiet-failure check skipped: %s", exc)
+        return ""
 
 
 def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) -> str:
@@ -21959,11 +21983,14 @@ def _split_prior_summary(older: list) -> tuple:
     return sections, dropped, others
 
 
-def _harness_record() -> str:
+def _harness_record(run_trajectory=None) -> str:
     """Facts the harness itself recorded, appended to a summary word for word.
 
     A model-written summary can blur which files exist and what was verified;
-    these two things are known exactly, so they are not left to the summarizer.
+    these are known exactly, so they are not left to the summarizer. With the
+    run's trajectory it also keeps which check is failing and how, which fixes
+    already missed, and the last check that passed: the details a summary most
+    often drops and a long run most needs afterwards.
     """
     lines = []
     files = list(dict.fromkeys(_TURN_FILES_TOUCHED))[-30:]
@@ -21972,6 +21999,11 @@ def _harness_record() -> str:
     ledger = verdict_ledger_summary()
     if ledger:
         lines.append(ledger)
+    if run_trajectory is not None:
+        try:
+            lines.extend(run_trajectory.compaction_facts())
+        except Exception as exc:  # noqa: BLE001 -- a missing fact must never stop a compaction
+            _log.debug("compaction facts skipped: %s", exc)
     return ("\n\n" + _HARNESS_RECORD_HEADING + "\n" + "\n".join(lines)) if lines else ""
 
 
@@ -22091,9 +22123,10 @@ def _constraints_block(lines: list) -> str:
             + "\n".join(note + kept))
 
 
-def _build_summary_message(sections: list, dropped: int, constraints: list | None = None) -> str:
+def _build_summary_message(sections: list, dropped: int, constraints: list | None = None,
+                           run_trajectory=None) -> str:
     """The summary system message, shrunk oldest-section-first if it is too long."""
-    record = _constraints_block(constraints or []) + _harness_record()
+    record = _constraints_block(constraints or []) + _harness_record(run_trajectory)
 
     def render() -> str:
         note = f"[{dropped} earlier summary section(s) dropped to fit]\n" if dropped else ""
@@ -22107,7 +22140,7 @@ def _build_summary_message(sections: list, dropped: int, constraints: list | Non
 
 def compact_messages(messages: list[dict], keep: int = COMPACTION_KEEP_MESSAGES,
                      *, completion_client=None, provider_name: str = "",
-                     model_name: str = "", budget=None) -> bool:
+                     model_name: str = "", budget=None, run_trajectory=None) -> bool:
     """Summarize everything but the last `keep` messages and replace the
     older block in place with a single system summary. Mutates `messages`
     in place (S.messages[:] = ...) rather than rebinding, because callers
@@ -22202,7 +22235,7 @@ def compact_messages(messages: list[dict], keep: int = COMPACTION_KEEP_MESSAGES,
         return False
     messages[:] = [{"role": "system",
                     "content": _build_summary_message([*prior_sections, summary], prior_dropped,
-                                                      constraint_lines)},
+                                                      constraint_lines, run_trajectory)},
                    *pinned, *recent]
     return True
 
@@ -22237,7 +22270,7 @@ def _drop_old_tool_output(messages: list[dict], keep: int = 2, head_chars: int =
 
 
 def _retry_after_context_overflow(messages, error, *, call, spin, trace, turn, budget,
-                                  loop_client, loop_provider, loop_model, max_tokens):
+                                  loop_client, loop_provider, loop_model, max_tokens, run_trajectory=None):
     """Shrink the history after a context-overflow rejection and retry once.
 
     Returns (response, None) on success, or (None, error) with the error to
@@ -22248,7 +22281,8 @@ def _retry_after_context_overflow(messages, error, *, call, spin, trace, turn, b
     try:
         shrunk = compact_messages(messages, completion_client=loop_client,
                                   provider_name=loop_provider or "",
-                                  model_name=loop_model or "", budget=budget)
+                                  model_name=loop_model or "", budget=budget,
+                                  run_trajectory=run_trajectory)
     except (AgentInterrupted, TurnBudgetExceeded):
         raise
     except Exception as exc:  # noqa: BLE001 -- the summary call may overflow too
@@ -24497,7 +24531,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                 compacted = compact_messages(
                     messages, completion_client=loop_client,
                     provider_name=loop_provider or "",
-                    model_name=loop_model or "", budget=budget)
+                    model_name=loop_model or "", budget=budget, run_trajectory=trajectory)
                 if compacted:
                     _log.info("auto-compacted conversation at turn %d (%d%% threshold)",
                               turn, COMPACTION_THRESHOLD_PCT)
@@ -24629,7 +24663,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                 response, e = _retry_after_context_overflow(
                     messages, e, spin=spin, trace=trace, turn=turn, budget=budget,
                     loop_client=loop_client, loop_provider=loop_provider,
-                    loop_model=loop_model, max_tokens=turn_max_tokens,
+                    loop_model=loop_model, max_tokens=turn_max_tokens, run_trajectory=trajectory,
                     call=lambda tokens: _create_completion_with_fallback(
                         messages, round_tools_def, temperature=temperature,
                         system_prompt=round_system_prompt, on_token=on_token,
@@ -24941,7 +24975,8 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                 try:
                     compact_messages(messages, completion_client=loop_client,
                                      provider_name=loop_provider or "",
-                                     model_name=loop_model or "", budget=budget)
+                                     model_name=loop_model or "", budget=budget,
+                                     run_trajectory=trajectory)
                 except Exception as exc:
                     _log.warning("compaction after repeated cut-offs failed: %s", exc)
                 last = str(_last_tool_output or "")[:500]
