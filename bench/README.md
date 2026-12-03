@@ -213,6 +213,21 @@ verified, could not verify, not verified) from the whole answer, not only its fi
 leads the end-of-run notes. COULD NOT VERIFY counts with not verified and points the likely cause at the
 environment.
 
+## Auditing the harness notes
+
+`note_audit.py` reads saved runs and lists every kind of `[agent8088]` note the
+model saw: how often, in how many runs, how many characters it added, and what
+the model did on its next turn (called something different, repeated the call
+it had just made, or made no further call). It changes nothing.
+
+```bash
+python bench/note_audit.py bench-runs/ --min-count 3 --json notes.json
+```
+
+A note that almost never changes the next action is a candidate to merge or
+drop. The pass column is the grader pass rate of the runs the note appeared in,
+which is correlation only: some notes appear because a run is already failing.
+
 ## Tasks
 
 | Task | Kind | Budget | What it exercises |
