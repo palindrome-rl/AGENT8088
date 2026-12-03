@@ -25,9 +25,11 @@ COLUMNS = (
     ("false_not_verified_rate", "false NV", "pct"),
     ("no_answer_rate", "no answer", "pct"),
     ("input_tokens", "tokens in", "{:,}"),
+    ("input_tokens_per_run", "in/run", "{:,.0f}"),
     ("output_tokens", "tokens out", "{:,}"),
     ("cost_usd", "cost $", "{:.2f}"),
     ("elapsed_sec", "minutes", "min"),
+    ("elapsed_sec_per_run", "min/run", "min"),
     ("compactions", "compact.", "{}"),
     ("success_after_compaction", "ok after compact.", "{}"),
     ("recoveries", "recoveries", "{}"),
@@ -54,6 +56,50 @@ def table(summary: dict) -> str:
         rows.append((name,) + tuple(_cell(group.get(key), form) for key, _, form in COLUMNS))
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     return "\n".join("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)) for row in rows)
+
+
+def _with_per_run(group: dict) -> dict:
+    """A summary saved before the per-run figures, with them worked out from its totals and run count."""
+    runs = int(group.get("runs") or 0)
+    filled = dict(group)
+    for per_run, total in (("input_tokens_per_run", "input_tokens"), ("elapsed_sec_per_run", "elapsed_sec")):
+        if filled.get(per_run) is None and runs and group.get(total) is not None:
+            filled[per_run] = float(group[total]) / runs
+    return filled
+
+
+def spread(info: dict) -> str:
+    """How many rounds there were and how far the mean score moved between them."""
+    lines = [f"\nrounds: {info['tasks']} tasks, {info['min_runs']} to {info['max_runs']} graded runs per task"]
+    if info["round_means"]:
+        means = " ".join(f"{m:.2f}" for m in info["round_means"])
+        lines.append(f"  mean score of each complete round (every task once): {means}")
+    if info["spread"] is not None:
+        lines.append(f"  spread between rounds (standard deviation): {info['spread']:.2f}")
+    if info["min_runs"] < benchlib.MIN_ROUNDS:
+        lines.append(f"  fewer than {benchlib.MIN_ROUNDS} runs of some task: a change of a few points may be "
+                     "run-to-run noise, not the build")
+    return "\n".join(lines)
+
+
+def compare_tasks(pairs: dict, round_spread) -> str:
+    """Task by task against the baseline: its mean grader score then and now."""
+    if not pairs["rows"]:
+        return "\nper task against the baseline: no task in common"
+    lines = ["\nper task against the baseline (mean grader score):",
+             f"  {'task':<26}{'then':>6}{'now':>6}{'change':>8}  runs then/now"]
+    for row in pairs["rows"]:
+        lines.append(f"  {row['task']:<26}{row['then']:>6.2f}{row['now']:>6.2f}{row['delta']:>+8.2f}  "
+                     f"{row['runs_then']}/{row['runs_now']}")
+    mean = pairs["mean_delta"]
+    lines.append(f"  {len(pairs['rows'])} tasks: {pairs['better']} better, {pairs['worse']} worse, "
+                 f"{pairs['same']} the same; mean change {mean:+.2f}")
+    if round_spread is not None and abs(mean) <= round_spread:
+        lines.append(f"  the mean change is within the spread between rounds ({round_spread:.2f}): "
+                     "not a measured difference")
+    if pairs["only_now"]:
+        lines.append(f"  not in the baseline: {', '.join(pairs['only_now'])}")
+    return "\n".join(lines)
 
 
 def causes(results: list) -> str:
@@ -89,12 +135,16 @@ def main(argv=None) -> int:
     if times and ends:
         print(f"runs from {benchlib.clock(times[0])} to {benchlib.clock(ends[-1])}")
     print(table(summary))
+    round_info = benchlib.rounds(results)
+    summary["rounds"] = round_info
+    print(spread(round_info))
     baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8")) if args.baseline else None
     if baseline:
-        base = baseline["overall"]
+        base = _with_per_run(baseline["overall"])
         print("\ncompared with the baseline (now / then):")
         for key, title, form in COLUMNS:
             print(f"  {title:<18} {_cell(summary['overall'].get(key), form):>10} / {_cell(base.get(key), form)}")
+        print(compare_tasks(benchlib.paired(results, baseline), round_info["spread"]))
     print(causes(results))
     if args.tier:
         tier = benchlib.load_tier(args.tier)
