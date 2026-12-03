@@ -26,7 +26,8 @@ from agent8088 import (app_check, backend_check, cli_anything, completion as com
                        documents, efficiency, local_models,
                        memory, patching, providers, render_check, routing, secret_scan, testing_support,
                        tool_output,
-                       trajectory, web_search, wsl_sandbox, npm_windows, write_checks)
+                       trajectory, web_search, wsl_sandbox, npm_windows, write_checks,
+                       quiet_failures)
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -15987,6 +15988,7 @@ def _budget_capped_timeout(timeout: int) -> int:
 
 def run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) -> str:
     _take_blocker_note()  # a refusal audited outside run_tool must not attach here
+    started = time.time()
     result = _run_tool(name, args, allow_plan, depth)
     if not isinstance(result, str) or result.startswith("ESCALATION_REQUEST"):
         return result
@@ -15999,7 +16001,29 @@ def run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) -> 
     note = _take_blocker_note() or (_timeout_note(result) if runs_commands else "")
     if not note and name == "execute_shell":
         note = _shell_timeout_hint(result, str((args or {}).get("command") or ""))
+    if not note and name in _QUIET_FAILURE_COMMAND_ARG:
+        note = _quiet_failure_note(str((args or {}).get(_QUIET_FAILURE_COMMAND_ARG[name]) or ""), result, started)
     return result + cwd_note + note
+
+
+# The argument that holds the command whose success may hide a failure, per tool.
+_QUIET_FAILURE_COMMAND_ARG = {"execute_shell": "command", "run_with_service": "check"}
+
+
+def _quiet_failure_note(command: str, result: str, started: float) -> str:
+    """One line when a command that succeeded hid a failure: a local request answered with an error page, or a file
+    its `>` redirect wrote is empty. "" otherwise, and "" whenever the check itself cannot run."""
+    try:
+        status = quiet_failures.http_error_page(command, result)
+        if status:
+            return quiet_failures.http_error_note(status)
+        folders = [folder for folder in dict.fromkeys((_choose_shell_cwd(), ARTIFACTS_ROOT)) if folder is not None]
+        # A second of slack: some file systems keep modification times to the second.
+        empty = quiet_failures.empty_outputs(command, result, folders, started - 1.0)
+        return quiet_failures.empty_output_note(empty) if empty else ""
+    except Exception as exc:  # noqa: BLE001 -- a note must never turn a finished command into an error
+        _log.debug("quiet-failure check skipped: %s", exc)
+        return ""
 
 
 def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) -> str:
