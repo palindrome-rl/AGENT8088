@@ -7803,20 +7803,34 @@ def _timeout_seconds(value) -> int | None:
     return int(seconds) if seconds >= 1 and seconds == seconds and seconds != float("inf") else None
 
 
-def _shell_timeout_hint(result: str) -> str:
+# Commands that run until stopped: a dev or file server, an app server, a watcher. A larger timeout only makes the
+# model wait longer for them; they belong in service_start.
+_SERVER_COMMAND_RE = re.compile(
+    r"(?:\bhttp\.server\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|start|serve|preview|watch)\b|\bvite\b"
+    r"|\bnext\s+(?:dev|start)\b|\b(?:live-server|http-server|nodemon|uvicorn|gunicorn|hypercorn)\b"
+    r"|\bflask\s+run\b|\bmanage\.py\s+runserver\b|\brails\s+s(?:erver)?\b|\bphp\s+-S\b|(?:^|\s)--watch\b"
+    r"|(?:^|[\s;&|(])serve(?:\s|$)|\bnode\s+\S*server\S*\.(?:c|m)?js\b)", re.IGNORECASE)
+
+
+def _shell_timeout_hint(result: str, command: str = "") -> str:
     """One line after an execute_shell timeout, before the repeated-timeout note takes over.
 
     The per-call timeout used to be named only after several timeouts in one turn; by then a model had often
-    restarted the command in the background and spent its turns polling a log. A command still at work can
-    instead be rerun with a longer limit, so the first timeout says so, and says when the limit is already
-    the most one command may take."""
+    restarted the command in the background and spent its turns polling a log. A build, install or test still at
+    work can instead be rerun with a longer limit, so the first timeout says so, and says when the limit is already
+    the most one command may take. A server never finishes, so for one the line points at service_start instead:
+    "still working" is true of a server too, and a longer timeout would only hold the run for longer."""
     match = _TIMEOUT_AFTER_RE.search(result or "")
     if not match:
         return ""
+    if _SERVER_COMMAND_RE.search(command or ""):
+        return (f"\n{_HARNESS_PREFIX}This looks like a server or watcher, which runs until stopped, so a larger "
+                "timeout only waits longer. Start it with service_start, or use run_with_service to run a check "
+                "against it.")
     ceiling = _budget_capped_timeout(MAX_TOOL_TIMEOUT_SECONDS)
     if int(match.group(1)) < ceiling:
-        return (f"\n{_HARNESS_PREFIX}If the command was still working rather than waiting for input, run it "
-                f"again with a larger timeout in seconds, up to {ceiling}.")
+        return (f"\n{_HARNESS_PREFIX}If this was a build, install or test still at work (not a server, and not "
+                f"waiting for input), run it again with a larger timeout in seconds, up to {ceiling}.")
     return (f"\n{_HARNESS_PREFIX}{ceiling}s is the most one command may run here. Narrow the command, or split "
             "it into shorter steps.")
 
@@ -15984,7 +15998,7 @@ def run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) -> 
                 if runs_commands else "")
     note = _take_blocker_note() or (_timeout_note(result) if runs_commands else "")
     if not note and name == "execute_shell":
-        note = _shell_timeout_hint(result)
+        note = _shell_timeout_hint(result, str((args or {}).get("command") or ""))
     return result + cwd_note + note
 
 

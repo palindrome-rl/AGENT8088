@@ -69,6 +69,35 @@ def test_run_tool_adds_the_hint_until_the_repeated_timeout_note_takes_over(block
     assert "max_tool_timeout_seconds" in results[2]
 
 
+@pytest.mark.parametrize("command", [
+    "python3 -m http.server 8000", "cd game && npm run dev", "npm start", "pnpm dev", "npx vite --port 5173",
+    "npx serve .", "live-server", "nodemon app.js", "uvicorn main:app", "flask run", "python manage.py runserver",
+    "php -S localhost:8000", "npx tsc --watch", "node server.js", "yarn preview",
+])
+def test_a_server_is_pointed_at_service_start_not_a_longer_timeout(blockers, command):
+    hint = blockers._shell_timeout_hint("Command timed out after 60s.", command)
+    assert "service_start" in hint and "larger timeout only waits longer" in hint
+    assert "up to 1200" not in hint
+
+
+@pytest.mark.parametrize("command", [
+    "npm install", "npm ci && npm run build", "npm test", "pip install -r requirements.txt", "make -j8",
+    "python3 -m pytest -q", "cargo build --release", "python serve_report.py", "grep -r observe src",
+])
+def test_builds_installs_and_tests_get_the_longer_timeout_hint(blockers, command):
+    hint = blockers._shell_timeout_hint("Command timed out after 60s.", command)
+    assert "larger timeout in seconds, up to 1200" in hint and "service_start" not in hint
+
+
+def test_run_tool_passes_the_command_to_the_hint(blockers, monkeypatch):
+    monkeypatch.setattr(blockers, "_run_tool", lambda *a, **k: "Command timed out after 60s.")
+    assert "service_start" in blockers.run_tool("execute_shell", {"command": "npm run dev"})
+
+
+def test_the_description_sends_servers_to_service_start(engine):
+    assert "A server or watcher never finishes" in engine.TOOL_SPECS["execute_shell"]["description"]
+
+
 def test_other_shell_tools_get_no_hint(blockers, monkeypatch):
     monkeypatch.setattr(blockers, "_run_tool", lambda *a, **k: "Command timed out after 120s.")
     assert "larger timeout" not in blockers.run_tool("git_clone", {"url": "x", "directory": "y"})
