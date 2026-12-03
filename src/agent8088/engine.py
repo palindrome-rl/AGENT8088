@@ -21900,6 +21900,32 @@ def estimate_prompt_tokens(messages, system_prompt: str = "", provider_name: str
     return _estimate_tokens(chars)
 
 
+# The estimate that decides when to compact and how many tokens a reply may use was chars / CHARS_PER_TOKEN alone. Code and
+# JSON run closer to 3 characters a token, so on a 64K window it read about 20% low: compaction fired near 92% of the
+# window instead of 75%, and a reply sized to the room the estimate saw was cut off by the window (prompt + reply =
+# exactly the window). The server's own count for the last request is already recorded (PROMPT_CALIBRATION, for the
+# context meter); this uses it for those two decisions as well. It can only raise the estimate, never lower it, and
+# without a reported count nothing changes. calibrate_context_estimate=0 turns it off.
+CALIBRATE_CONTEXT_ESTIMATE = str(APP_CONFIG.get("calibrate_context_estimate", "1")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _request_context_tokens(messages, system_prompt: str, tools_def, provider_name: str = "", model_name: str = "") -> int:
+    """Tokens the next request is expected to take: the character estimate with any tool schemas that are sent, raised to
+    the server-calibrated count when the last request of this conversation reported one."""
+    plain = _estimate_tokens(_estimate_context_chars(messages, system_prompt or "")
+                             + _sent_tool_schema_chars(tools_def, provider_name))
+    if not CALIBRATE_CONTEXT_ESTIMATE:
+        return plain
+    cal = PROMPT_CALIBRATION
+    provider = provider_name or ACTIVE_PROVIDER or DEFAULT_PROVIDER or ""
+    model = model_name or MODEL_NAME or ""
+    if not (cal.get("tokens") and cal.get("chars") and cal.get("messages_id") == id(messages)
+            and cal.get("model") == model and cal.get("provider") == provider):
+        return plain
+    # The server's count already includes any tool schemas that were sent, so none are added to it.
+    return max(plain, estimate_prompt_tokens(messages, system_prompt or "", provider, model))
+
+
 _SUMMARY_PREFIX = "Conversation summary:\n"
 _SUMMARY_SEPARATOR = "\n\n---\n"
 _HARNESS_RECORD_HEADING = "## Harness record (kept exactly; not written by the model)"
@@ -24447,9 +24473,9 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
         # request (native tool calling), so the real prompt can't pass the
         # overflow line before compaction fires. Text tools are already in
         # the system prompt.
-        context_tokens_estimate = _estimate_tokens(
-            _estimate_context_chars(messages, round_system_prompt or "")
-            + _sent_tool_schema_chars(round_tools_def, loop_provider))
+        context_tokens_estimate = _request_context_tokens(
+            messages, round_system_prompt or "", round_tools_def,
+            loop_provider or ACTIVE_PROVIDER or DEFAULT_PROVIDER, loop_model or MODEL_NAME)
         if (COMPACTION_THRESHOLD_PCT > 0 and turn_context_window
                 and len(messages) >= COMPACTION_KEEP_MESSAGES + 2
                 and turn >= compaction_retry_turn
@@ -24566,9 +24592,9 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
         # turn. Asking for the full completion limit on a long history -- or
         # doubling it on a length retry -- produced exactly that request.
         if turn_context_window:
-            prompt_tokens_estimate = _estimate_tokens(
-                _estimate_context_chars(messages, round_system_prompt or "")
-                + _sent_tool_schema_chars(round_tools_def, loop_provider))
+            prompt_tokens_estimate = _request_context_tokens(
+                messages, round_system_prompt or "", round_tools_def,
+                loop_provider or ACTIVE_PROVIDER or DEFAULT_PROVIDER, loop_model or MODEL_NAME)
             headroom = turn_context_window - prompt_tokens_estimate - CONTEXT_SAFETY_TOKENS
             turn_max_tokens = max(MIN_TURN_COMPLETION_TOKENS, min(turn_max_tokens, headroom))
         loop_watch = None
