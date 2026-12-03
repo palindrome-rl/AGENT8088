@@ -81,6 +81,14 @@ python bench/report.py bench-runs/results.jsonl --json baseline.json
 python bench/report.py new-runs/results.jsonl --baseline baseline.json
 ```
 
+The report also shows tokens and minutes per run, so sets of different sizes
+compare, and the rounds: round k is each task's k-th run, and the spread is how
+far the mean score moved between complete rounds. With a baseline it compares
+each task's mean score then and now, matching tasks by name. Run each task at
+least 3 times before calling a change better or worse: with fewer, the report
+warns that a few points may be run-to-run noise, and a mean change within the
+spread is reported as not a measured difference.
+
 ## Tier 0: saved runs, replayed on every PR
 
 A live run takes minutes to hours and a GPU. Most verdict changes do not need one. `tests/verdict_corpus/` holds
