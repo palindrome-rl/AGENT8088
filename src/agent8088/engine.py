@@ -18393,6 +18393,10 @@ def collect_secret_values(config: dict, env_values: dict = None) -> list:
             candidate = env_values.get(value) or os.environ.get(value, "")
         else:
             candidate = value
+        # "*_tokens" entries are token budgets (browser_llm_min_tokens=4096), and a bare number is
+        # never a credential; registering one as a secret rewrites that number wherever it appears.
+        if ("tokens" in key.lower() or candidate.strip().replace(".", "", 1).isdigit()):
+            continue
         if (any(part in key.lower() for part in ("key", "token", "secret", "password"))
                 and len(candidate) >= 4
                 and candidate.lower() not in (
@@ -18421,14 +18425,31 @@ def _strip_special_tokens(text: str) -> str:
     return _SPECIAL_TOKEN_RE.sub("", text)
 
 
+# A long run of base64 characters is image or file data, not a secret. Replacing a short value inside it
+# corrupts the payload (the model server then rejects the whole request), so redaction skips these runs.
+_BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/=]{256,}")
+
+
 def _redact_secrets(text: str) -> str:
     if not text:
         return text
-    for v in sorted(set(_SECRET_VALUES) | set(collect_secret_values(APP_CONFIG)),
-                    key=len, reverse=True):
-        if v in text:
-            text = text.replace(v, "[redacted]")
-    return text
+    secrets = sorted(set(_SECRET_VALUES) | set(collect_secret_values(APP_CONFIG)), key=len, reverse=True)
+    if not any(v in text for v in secrets):
+        return text
+
+    def redact_plain(chunk: str) -> str:
+        for v in secrets:
+            if v in chunk:
+                chunk = chunk.replace(v, "[redacted]")
+        return chunk
+
+    out, last = [], 0
+    for m in _BASE64_RUN_RE.finditer(text):
+        out.append(redact_plain(text[last:m.start()]))
+        out.append(m.group(0))
+        last = m.end()
+    out.append(redact_plain(text[last:]))
+    return "".join(out)
 
 
 # Below this length a "secret" is too generic to match on without constant
