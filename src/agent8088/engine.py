@@ -709,6 +709,9 @@ MAX_COMPLETION_CONTINUATIONS = max(0, _config_int(
 # Times a request that asks for work may be sent back to start it when no tool has run yet and the reply is
 # empty or only says what comes next. Outside the completion budget: nothing has been done to check.
 NOT_STARTED_ASKS = max(0, _config_int("max_not_started_asks", 2))
+# Times a reply that would end the run may be sent back because the request names a kind of file as a deliverable
+# ("one HTML file", "the SVG as its own file") and no such file exists yet. Bounded, and outside the completion budget.
+MISSING_KIND_ASKS = max(0, _config_int("max_missing_deliverable_asks", 2))
 # The parts of a request are checked against what the run delivered. With this on, a
 # paragraph that states three or more requirements builds a checklist too, and a part
 # that asks for something to be built counts as done only when the delivered files show
@@ -8346,7 +8349,12 @@ def _exec_browser_test(args: dict) -> str:
     try:
         steps = browser_test.parse_steps(args.get("steps"))
     except ValueError as exc:
-        return f"Error: {exc}"
+        # A step the model wrote wrongly (a limit, a missing field) is fixed by rewriting it. Returned as a plain
+        # "Error:", it was marked unrecoverable, and one such slip ended a play-test that had not started.
+        return efficiency.tool_error(
+            'invalid_input', str(exc),
+            'Rewrite the step named in the message so it follows the tool description and limits, then run the test again.',
+            recoverable=True)
     executable = _playwright_chromium_executable()
     if not executable:
         return ("browser test could not run: no Chromium for Playwright is installed here. "
@@ -23188,6 +23196,17 @@ def _missing_required_files(trajectory, reply: str, request: str) -> list:
     return completion_checks.annotate_missing(missing, [PROJECT_ROOT, Path.cwd()], mirrors) if mirrors else missing
 
 
+def _missing_output_kinds(trajectory, request: str) -> list:
+    """File kinds the request names as deliverables ("one HTML file") with no matching file from this run."""
+    try:
+        return completion_checks.missing_output_kinds(
+            request, trajectory.written_paths(), [PROJECT_ROOT, ARTIFACTS_ROOT],   # the roots the start inventory covers
+            start_files=trajectory.start_files, landed=trajectory.data.get("redirected_writes") or [])
+    except Exception as exc:  # noqa: BLE001 -- a check that cannot run must never stop a reply from being taken
+        _log.warning("deliverable-kind check failed to run: %s", exc)
+        return []
+
+
 def _record_unmet_checks(budget, trajectory, *, reply: str, request: str, depth: int) -> list:
     """Name what a reply accepted WITHOUT the completion checks leaves undone.
 
@@ -23223,6 +23242,9 @@ def _record_unmet_checks(budget, trajectory, *, reply: str, request: str, depth:
         missing = _missing_required_files(trajectory, reply, request)
         if missing:
             reasons.append("missing or empty files: " + ", ".join(missing[:6]))
+        absent_kinds = _missing_output_kinds(trajectory, request)
+        if absent_kinds:
+            reasons.append("no file written for: " + ", ".join(k.upper() + " file" for k in absent_kinds))
         # Only strings that carry a digit or a known key prefix end the run unverified. One that only looks like a key
         # (words, no digit) is what the in-run check asks about once and then takes as the model's answer; it was
         # never a reason for the headline there, and is not one here, where that question is skipped.
@@ -24281,6 +24303,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
     parse_error_retries = 0   # times a call's arguments were unparseable JSON
     empty_retries = 0    # times the model returned no answer (reasoning-only turn)
     not_started_asks = 0  # times a reply before any tool call was sent back to start the work
+    missing_kind_asks = 0  # times a would-be final reply was sent back because a named kind of file does not exist
     length_retries = 0   # consecutive token-limited calls; incomplete, never executed
     last_call_tokens = 0  # completion tokens of the last call that finished normally
     recent_call_tokens = []  # the last few, for the adaptive first-call cap
@@ -25179,6 +25202,29 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                     trace.append({"turn": turn, "type": "not_started", "empty": not answer,
                                   "asks": not_started_asks, "lost_tokens": lost_tokens})
                 continue
+
+            # A reply that would end the run while the request names a kind of file ("one HTML file") that has not
+            # been written. This once let a run end after 29 minutes with only a preview page. Sent back at most
+            # MISSING_KIND_ASKS times, so a file that truly cannot be made still ends in an honest answer.
+            if (trajectory is not None and depth == 0 and seen_signatures and not forcing and not unknown
+                    and round_allowed_tools and missing_kind_asks < MISSING_KIND_ASKS and not answer_asked
+                    and PERMISSION_MODE != "plan-only" and completion_checks.asks_for_work(request_text)):
+                absent = _missing_output_kinds(trajectory, request_text)
+                if absent:
+                    missing_kind_asks += 1
+                    if not answer:
+                        thinking_off_retry = True
+                    if on_result:
+                        on_result("error", f"No {', '.join(absent)} file written yet — asking the model to write it.")
+                    written_now = [Path(p).name for p in trajectory.written_paths()][-6:]
+                    messages.append(_harness_turn(completion_checks.MISSING_KIND_ASK.format(
+                        kinds=completion_checks.describe_kinds(absent),
+                        written=", ".join(written_now) or "none",
+                        that="it" if len(absent) == 1 else "them")))
+                    if trace is not None:
+                        trace.append({"turn": turn, "type": "missing_deliverable_kind", "kinds": absent,
+                                      "asks": missing_kind_asks, "empty": not answer})
+                    continue
 
             # Reasoning-only / empty turn: nudge once for a plain answer rather than
             work_pending = (trajectory is not None and completion_budget.enabled
