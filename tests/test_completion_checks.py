@@ -529,3 +529,49 @@ def test_hyphenated_words_about_tests_are_not_claimed_test_files(reply):
 ])
 def test_real_test_file_names_are_still_claims(reply, found):
     assert c._claimed_but_unwritten(reply.lower(), [], []) == found
+
+
+# --- a deliverable named by its kind, not its path ------------------------------------
+
+
+KIND_REQUEST = ("Delivery: the pelican SVG as its own file, the game as one HTML file that runs offline, "
+                "and the data file. Keep everything in the project folder.")
+
+
+def test_named_output_kinds_finds_the_kinds_a_request_asks_to_deliver():
+    assert c.named_output_kinds(KIND_REQUEST) == ["html", "svg"] or set(c.named_output_kinds(KIND_REQUEST)) == {"html", "svg"}
+
+
+@pytest.mark.parametrize("request_text", [
+    "Open the CSV file and summarise it.",
+    "Read the JSON file, then write a report.",
+    "Fix the bug in utils.py.",
+])
+def test_a_kind_named_as_input_or_not_at_all_is_not_a_deliverable(request_text):
+    assert c.named_output_kinds(request_text) == []
+
+
+def test_missing_output_kinds_reports_kinds_with_no_file(tmp_path):
+    assert c.missing_output_kinds(KIND_REQUEST, [], [tmp_path], start_files=c.inventory([tmp_path])) == ["html", "svg"] \
+        or set(c.missing_output_kinds(KIND_REQUEST, [], [tmp_path], start_files=c.inventory([tmp_path]))) == {"html", "svg"}
+
+
+def test_missing_output_kinds_counts_a_file_a_build_script_made(tmp_path):
+    start = c.inventory([tmp_path])
+    (tmp_path / "game.html").write_text("<html>x</html>", encoding="utf-8")
+    (tmp_path / "bike.svg").write_text("<svg/>", encoding="utf-8")
+    assert c.missing_output_kinds(KIND_REQUEST, [], [tmp_path], start_files=start) == []
+
+
+def test_missing_output_kinds_ignores_an_empty_file_and_one_that_was_already_there(tmp_path):
+    (tmp_path / "old.html").write_text("<html>old</html>", encoding="utf-8")
+    start = c.inventory([tmp_path])
+    (tmp_path / "bike.svg").write_text("", encoding="utf-8")
+    assert set(c.missing_output_kinds(KIND_REQUEST, [], [tmp_path], start_files=start)) == {"html", "svg"}
+
+
+def test_missing_output_kinds_counts_a_written_path(tmp_path):
+    start = c.inventory([tmp_path])
+    page = tmp_path / "x.html"
+    page.write_text("<html>x</html>", encoding="utf-8")
+    assert c.missing_output_kinds("Make the game as one HTML file.", [str(page)], [tmp_path], start_files=start) == []

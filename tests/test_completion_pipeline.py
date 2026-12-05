@@ -356,3 +356,43 @@ def test_a_diverted_file_still_gets_the_end_of_run_smoke_test(eng, monkeypatch, 
     answer = run(eng, "Write a script that does something.", script)
     assert script.nudges("smoke test of what you built failed"), script.sent
     assert "syntax error" in " ".join(script.sent)
+
+
+# --- a deliverable named by its kind ("one HTML file") ----------------------------------------
+
+
+def test_a_final_reply_with_no_html_file_is_sent_back_to_write_it(eng, monkeypatch, tmp_path):
+    """The request names an HTML file without a path. A run that only wrote notes must be asked for the page,
+    and when it then writes it the run ends normally."""
+    script = Script(eng, monkeypatch, [
+        _call("write_file", filename="notes.txt", content="plan\n"),
+        "All done, the game is ready.",
+        _call("write_file", filename="game.html", content="<html><body>game</body></html>"),
+        "The game is in game.html.",
+    ], tool=failing_then_ok([]))
+    answer = run(eng, "Build a small game and deliver it as one HTML file that runs offline.", script)
+    assert script.nudges("no such file has been written yet"), script.sent
+    assert answer.startswith("The game is in game.html")
+
+
+def test_the_missing_file_ask_is_capped_at_two(eng, monkeypatch, tmp_path):
+    """A model that never writes the page still gets an honest ending after two asks, not an endless loop."""
+    script = Script(eng, monkeypatch, [
+        _call("write_file", filename="notes.txt", content="plan\n"),
+        "Done.",
+        "Still done.",
+        "Really done.",
+        "Finished.",
+    ], tool=failing_then_ok([]))
+    run(eng, "Build a small game and deliver it as one HTML file that runs offline.", script)
+    asks = [m for m in script.sent if "no such file has been written yet" in m]
+    assert len(asks) == 2, script.sent
+
+
+def test_a_request_that_names_no_kind_of_file_is_not_asked(eng, monkeypatch, tmp_path):
+    script = Script(eng, monkeypatch, [
+        _call("write_file", filename="notes.txt", content="plan\n"),
+        "I wrote the notes.",
+    ], tool=failing_then_ok([]))
+    run(eng, "Write some notes about the plan.", script)
+    assert not script.nudges("no such file has been written yet"), script.sent
