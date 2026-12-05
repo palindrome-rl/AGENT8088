@@ -30,7 +30,8 @@ For what a selector cannot reach (a canvas game, a drawing app, a drag-and-drop 
         "selector" makes points relative to that element)
     {"type": "hello"}                           type into whatever has focus ("selector" clicks it first)
     {"press": "ArrowLeft", "times": 3}          a key several times
-    {"hold": "ArrowRight", "ms": 600}           hold a key down (at most 5000 ms), then release it
+    {"hold": "ArrowRight", "ms": 600}           hold a key down (at most 60000 ms), then release it; a game that must
+                                                be ridden or played for many seconds can be held that long in one step
     {"keydown": "Space"} / {"keyup": "Space"}
     {"viewport": [375, 740]}                    resize the window (a phone-sized screen)
 
@@ -64,8 +65,9 @@ from pathlib import Path
 
 MAX_STEPS = 40
 STEP_TIMEOUT = 5.0
-TOTAL_TIMEOUT = 90.0
+TOTAL_TIMEOUT = 150.0    # room for one 60 s hold plus the steps around it (the tool's own timeout is 210 s)
 MAX_WAIT_MS = 5000
+MAX_HOLD_MS = 60000      # a key held down: playing a game takes many seconds, a wait does not
 MAX_SHOTS = 4            # screenshots and inspect images one test may attach
 MAX_PRESS_TIMES = 50
 MAX_INSPECT_ITEMS = 40
@@ -264,8 +266,8 @@ def _check_step(n: int, action: str, step: dict) -> None:
         if not isinstance(value, str) or not value:
             raise ValueError(f"{where} needs a non-empty string")
         ms = step.get("ms", 300)
-        if action == "hold" and not (_is_int(ms) and 0 < ms <= MAX_WAIT_MS):
-            raise ValueError(f"{where}: ms is a whole number of milliseconds, at most {MAX_WAIT_MS}")
+        if action == "hold" and not (_is_int(ms) and 0 < ms <= MAX_HOLD_MS):
+            raise ValueError(f"{where}: ms is a whole number of milliseconds, at most {MAX_HOLD_MS}")
     elif action == "press" and "times" in step:
         if not (_is_int(step["times"]) and 1 <= step["times"] <= MAX_PRESS_TIMES):
             raise ValueError(f"{where}: times is a whole number from 1 to {MAX_PRESS_TIMES}")
@@ -435,9 +437,18 @@ def _step(tab, step: dict, index: int, origin: str, run_state: dict | None = Non
             found = text in body
             if found != (action == "expect_text"):
                 shown = " ".join(body.split())[:160]
+                hint = ""
+                if action == "expect_text" and not where:
+                    try:
+                        has_canvas = tab.locator("canvas").count() > 0
+                    except Exception:  # noqa: BLE001 -- a hint only; never turn a failed check into a crash
+                        has_canvas = False
+                    if has_canvas:
+                        hint = (" (this page has a <canvas>: text drawn on a canvas is pixels, not page text, so no text "
+                                "check can see it; use screenshot, expect_changed or expect_js to check it)")
                 return StepResult(index, action, False,
                                   f"{text!r} {'not found' if action == 'expect_text' else 'is shown'}"
-                                  f"{' in ' + where if where else ''}; the page shows: {shown!r}")
+                                  f"{' in ' + where if where else ''}; the page shows: {shown!r}{hint}")
             return StepResult(index, action, True, repr(text))
         elif action in ("expect_visible", "expect_hidden"):
             state = "visible" if action == "expect_visible" else "hidden"

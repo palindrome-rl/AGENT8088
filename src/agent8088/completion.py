@@ -721,6 +721,67 @@ def missing_outputs(request: str, reply: str, written: Iterable[str],
     return missing
 
 
+# --- A deliverable named by its kind, not its path ("the game as one HTML file") -------------------------------------
+# named_output_paths only sees a request that spells a file name. A request that says "one HTML file" or "the SVG as
+# its own file" names no path, so a run could end with only a preview page and nothing asked for. The kinds below are
+# the ones whose existence is easy to check: a file of that extension, written or changed during the run.
+_KIND_EXTENSIONS = {"html": ("html", "htm"), "svg": ("svg",), "csv": ("csv",), "json": ("json",), "pdf": ("pdf",)}
+_KIND_FILE = re.compile(r"\b(html|svg|csv|json|pdf)\s+file\b", re.IGNORECASE)
+_KIND_OWN_FILE = re.compile(
+    r"\b(html|svg|csv|json|pdf)\b[^.;\n]{0,30}?\bas\s+(?:its|their|a)\s+(?:own|separate)\s+file\b", re.IGNORECASE)
+
+MISSING_KIND_ASK = (
+    "The request names {kinds} as part of what you deliver, and no such file has been written yet "
+    "(files written so far: {written}). Do not give a final answer yet. Write {that} now with a tool, "
+    "then check it. If it truly cannot be made, say exactly why.")
+
+
+def named_output_kinds(request: str) -> list[str]:
+    """File kinds ("html", "svg", ...) the request asks to be delivered, in the order named. A kind named as something
+    to read ("open the CSV file", "from the JSON file") is an input, not a deliverable."""
+    found: list[str] = []
+    for sentence in _SENTENCE_SPLIT.split(_prose(request)):
+        for pattern in (_KIND_FILE, _KIND_OWN_FILE):
+            for match in pattern.finditer(sentence):
+                before = sentence[:match.start()]
+                outputs = [m.end() for m in _OUTPUT_CUE.finditer(before)]
+                inputs = [m.end() for m in _INPUT_CUE.finditer(before)]
+                if inputs and (not outputs or max(inputs) > max(outputs)):
+                    continue
+                kind = match.group(1).lower()
+                if kind not in found:
+                    found.append(kind)
+    return found
+
+
+def missing_output_kinds(request: str, written: Iterable[str], roots: Iterable[Path],
+                         start_files: dict | None = None, landed: Iterable = ()) -> list[str]:
+    """Kinds the request names as deliverables that no non-empty file of this run provides. A file counts when this
+    run wrote it (where it landed, if a sandbox moved it) or when it appeared or changed under `roots` since the
+    request started, which covers a file a build script produced. Without a start inventory any such file counts."""
+    kinds = named_output_kinds(request)
+    if not kinds:
+        return []
+    roots = [Path(r) for r in roots]
+    paths = [str(p) for p in written] + [str(pair[1]) for pair in landed if len(pair) > 1]
+    on_disk = inventory(roots)
+    missing: list[str] = []
+    for kind in kinds:
+        exts = _KIND_EXTENSIONS[kind]
+        wrote = any(PurePath(p).suffix.lower().lstrip(".") in exts and _nonempty_file(Path(p)) for p in paths)
+        appeared = any(PurePath(fid).suffix.lower().lstrip(".") in exts and info[0] > 0
+                       and (start_files is None or start_files.get(fid) != info)
+                       for fid, info in on_disk.items())
+        if not (wrote or appeared):
+            missing.append(kind)
+    return missing
+
+
+def describe_kinds(kinds: Iterable[str]) -> str:
+    names = [("an " if k in ("html", "svg") else "a ") + k.upper() + " file" for k in kinds]
+    return " and ".join(names)
+
+
 # A delete the run ran itself: `rm -f artifacts/shim.py`, `del x.py`, `Remove-Item x.py`. Any word boundary starts
 # one, because the saved command lines are flattened: a script's second line follows its first after a space.
 _DELETE_STEP = re.compile(r"(?<![\w./\\-])(?:rm|del|erase|remove-item|ri)(?:\.exe)?\s+([^;&|\n]+)", re.IGNORECASE)
