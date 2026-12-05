@@ -230,3 +230,12 @@ def test_without_a_browser_it_says_how_to_get_one(engine, registry, monkeypatch)
     monkeypatch.setattr(engine, "_playwright_chromium_executable", lambda: None)
     out = engine._exec_browser_test({"url": "http://127.0.0.1:5555/", "steps": '[{"expect_text": "x"}]'})
     assert "playwright install chromium" in out
+
+
+def test_a_badly_written_step_is_a_recoverable_error(engine):
+    """A step over a limit used to come back as an unrecoverable tool failure, which ended a play-test that had not
+    started. It must say what to fix and mark itself recoverable."""
+    result = engine._exec_browser_test({"url": "http://127.0.0.1:1/", "steps": '[{"hold": "ArrowUp", "ms": 99999}]'})
+    assert '"recoverable": true' in result, result
+    assert "at most 60000" in result, result
+    assert '"code": "invalid_input"' in result, result
