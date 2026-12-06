@@ -68,6 +68,12 @@ max_turns=400
 # dynamic_turns_ceiling_multiplier=3
 # Rounds granted per extension once progress is shown.
 # dynamic_turns_extension=5
+# /goal <text> runs one turn after another until the harness verdict says VERIFIED. It stops after
+# goal_max_rounds turns or goal_max_minutes, after goal_max_provider_errors provider errors in a row
+# (it waits 30 s, 60 s, ... up to 5 min between them), or on ESC.
+# goal_max_rounds=12
+# goal_max_minutes=180
+# goal_max_provider_errors=6
 #
 # These bound ROUNDS. The separate wall-clock/token/cost ceilings bound what
 # those rounds may consume, and raising max_turns does not raise them:

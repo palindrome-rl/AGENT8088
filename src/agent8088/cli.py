@@ -2719,7 +2719,7 @@ def do_chat(query):
         _after_turn_plan_state()
         S.turn_open = False   # stopped on purpose, not lost
         _save_session_safely()
-        return
+        return None
 
     left = _answer_left_to_show(answer)
     if left:
@@ -2742,6 +2742,7 @@ def do_chat(query):
     _after_turn_plan_state()
     S.turn_open = False
     _save_session_safely()
+    return answer
 
 
 # ---------------------------------------------------------------------------
@@ -2813,6 +2814,7 @@ COMMAND_SPECS = (
     ("tool-selection", "/tool-selection [hybrid|full|auto]", "Set native tool schemas sent to the model (persists)", ()),
     ("save", "/save <file>", "Save conversation + last trace to a JSON file", ()),
     ("task", "/task [start|resume|end|delete|output|list] <value>", "Manage durable long-running tasks", ()),
+    ("goal", "/goal <what done looks like>", "Keep working, round after round, until the harness verifies the goal; ESC stops", ()),
     ("schedule", "/schedule [list|add <cron> <task>|remove <index-or-task>]", "Add/list/remove a recurring run of this agent (cron/Task Scheduler)", ()),
     ("browser", "/browser [status|close|reset]", "Inspect or close the active reusable browser session", ()),
     ("help", "/help", "Show this list", ()),
@@ -2930,6 +2932,11 @@ COMMAND_DETAILS = {
     "tool-selection": "/tool-selection shows the mode; /tool-selection hybrid|full|auto sets how "
                       "many tool schemas are sent to the model each turn. Saved.",
     "save": "/save <file> saves the conversation and the last trace to a JSON file.",
+    "goal": "/goal <what done looks like> keeps the agent working on it round after round until the harness's own "
+            "verdict says VERIFIED (or, for work that changes no files, until it answers with nothing failing). After "
+            "each round it carries on from what the harness found; after a provider error it waits and carries on. "
+            "It stops on ESC, after goal_max_rounds rounds (default 12), after goal_max_minutes (default 180), when "
+            "the same problem comes back three rounds in a row, or when a check cannot run on this machine.",
     "task": "/task start <goal> starts a durable task that survives restarts; /task resume <id>; "
             "/task end <id>; /task delete <id> removes a task that is not running; "
             "/task output <id> shows its latest answer; /task list.",
@@ -3248,6 +3255,120 @@ def cmd_cli_anything(rest):
         "first, preserve Agent8088's permissions and sandbox boundaries, and "
         f"complete or clearly report blockers: {task}"
     )
+
+
+# /goal: the agent keeps going until the harness's own verdict says the goal is met. The verdict, not the model's
+# claim, decides: "Verdict: VERIFIED" ends it; NOT VERIFIED, PARTLY VERIFIED, a turn or time limit and a provider
+# error all lead to another round that starts from what the harness found.
+GOAL_MAX_ROUNDS = max(1, A._config_int("goal_max_rounds", 12))
+GOAL_MAX_MINUTES = max(1, A._config_int("goal_max_minutes", 180))
+GOAL_MAX_PROVIDER_ERRORS = max(1, A._config_int("goal_max_provider_errors", 6))
+GOAL_REPEAT_STOP = 3          # the same problem this many rounds in a row means another round will not fix it
+_GOAL_FIRST = ("Goal: {goal}\n\nWork until this goal is met and shown to be met by a real check (a test run, "
+               "running the program, opening the page). The harness checks the result after this round and asks you "
+               "to continue if it is not verified yet, so do the work in concrete steps rather than describing it.")
+_GOAL_NEXT = ("Continue working toward the goal; do not start over. After the last round the harness found: {why}\n"
+              "Fix that, then check the result again.\n\nGoal: {goal}")
+_GOAL_AFTER_ERROR = ("Continue working toward the goal from where you stopped; the last round ended on a model provider "
+                     "error, not on anything you did. Do not start over.\n\nGoal: {goal}")
+
+
+def _goal_outcome(answer, end_reason: str) -> tuple[str, str]:
+    """("done" | "continue" | "error" | "stop", why) for one /goal round, from the harness's verdict and end reason."""
+    if end_reason == "interrupted":
+        return "stop", "stopped with ESC"
+    if end_reason == "model_error":
+        return "error", "the model provider failed"
+    text = str(answer or "")
+    first = text.strip().splitlines()[0] if text.strip() else ""
+    if first.startswith("NOT VERIFIED:"):
+        return "continue", first.removeprefix("NOT VERIFIED:").strip().removesuffix(
+            "Details are in the notes at the end.").strip().rstrip(".")
+    match = re.search(r"^Verdict: (VERIFIED|PARTLY VERIFIED|COULD NOT VERIFY) \((.*)\)\.\s*$", text, re.MULTILINE)
+    if match:
+        level, why = match.group(1), match.group(2)
+        if level == "VERIFIED":
+            return "done", why
+        if level == "COULD NOT VERIFY":
+            return "stop", f"a check could not run on this machine ({why})"
+        return "continue", f"only partly verified: {why}"
+    if end_reason == "answered":
+        return "done", "answered, and nothing failed"
+    labels = {"checks_failed": "a check was still failing", "turn_limit": "the round hit its turn limit",
+              "no_progress": "the round stopped making progress", "time_budget": "the round ran out of time",
+              "budget": "the round ran out of budget"}
+    return "continue", labels.get(end_reason, "the round ended without a verified result")
+
+
+def _goal_wait(seconds: float) -> bool:
+    """Wait before the next round; True when ESC was pressed during the wait."""
+    with EscListener() as esc:
+        return esc.triggered.wait(seconds)
+
+
+def run_goal(goal: str) -> str:
+    """Run /goal rounds until the goal is verified or a stop condition holds; returns why it ended."""
+    started = time.time()
+    rounds = errors = repeats = 0
+    last_why = None
+    message = _GOAL_FIRST.format(goal=goal)
+    previous_record = S.record_end_reason
+    S.record_end_reason = True   # the end reason of each round comes from its trace
+    try:
+        while True:
+            rounds += 1
+            console.print(Text(f"  goal · round {rounds} of at most {GOAL_MAX_ROUNDS}", style="#237dd7"))
+            answer = do_chat(message)
+            outcome, why = _goal_outcome(answer, _run_end_reason(S.last_trace))
+            minutes = (time.time() - started) / 60
+            if outcome == "done":
+                return _goal_end(f"goal reached after {rounds} round{'s' if rounds != 1 else ''} ({why})", started)
+            if outcome == "stop":
+                return _goal_end(f"goal stopped: {why}", started)
+            if rounds >= GOAL_MAX_ROUNDS:
+                return _goal_end(f"goal not reached after {rounds} rounds (goal_max_rounds); last: {why}", started)
+            if minutes >= GOAL_MAX_MINUTES:
+                return _goal_end(f"goal not reached in {GOAL_MAX_MINUTES} minutes (goal_max_minutes); last: {why}",
+                                 started)
+            if outcome == "error":
+                errors += 1
+                if errors > GOAL_MAX_PROVIDER_ERRORS:
+                    return _goal_end(f"goal stopped: the model provider failed {errors} rounds in a row", started)
+                wait = min(300, 30 * 2 ** (errors - 1))
+                console.print(Text(f"  goal · provider error; waiting {wait}s before carrying on (ESC stops)",
+                                   style="dim"))
+                if _goal_wait(wait):
+                    return _goal_end("goal stopped with ESC", started)
+                message = _GOAL_AFTER_ERROR.format(goal=goal)
+                continue
+            errors = 0
+            repeats = repeats + 1 if why == last_why else 1
+            last_why = why
+            if repeats >= GOAL_REPEAT_STOP:
+                return _goal_end(f"goal stopped: the same problem came back {repeats} rounds in a row ({why})",
+                                 started)
+            console.print(Text(f"  goal · not there yet: {why}", style="dim"))
+            message = _GOAL_NEXT.format(why=why, goal=goal)
+    finally:
+        S.record_end_reason = previous_record
+
+
+def _goal_end(summary: str, started: float) -> str:
+    elapsed = time.time() - started
+    console.print(Text(f"  goal · {summary} · {elapsed / 60:.1f} min", style="#237dd7"))
+    return summary
+
+
+def cmd_goal(rest):
+    """Keep working on a goal, round after round, until the harness verifies it."""
+    goal = (rest or "").strip()
+    if not goal:
+        console.print("[dim]usage: /goal <what done looks like>, e.g. /goal the tests in tests/ pass and "
+                      "python app.py runs. ESC stops it.[/dim]")
+        return
+    if _refuse_held_execution():
+        return
+    run_goal(goal)
 
 
 def cmd_task(rest):
@@ -7660,6 +7781,7 @@ COMMANDS = {
     "maxturns": cmd_maxturns, "tool-selection": cmd_tool_selection, "limits": cmd_limits, "save": cmd_save,
     "memory": cmd_memory,
     "task": cmd_task,
+    "goal": cmd_goal,
     "schedule": cmd_schedule,
     "browser": cmd_browser,
 }
