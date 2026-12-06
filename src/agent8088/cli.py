@@ -268,6 +268,7 @@ from agent8088 import engine as A
 from agent8088 import fusion
 from agent8088 import secret_scan
 from agent8088 import searxng_provision
+from agent8088 import transcript_view
 from agent8088.logging_setup import configure_logging
 
 
@@ -287,6 +288,7 @@ class Session:
         self.messages = []
         self.trajectory_state = {}
         self.hold = False  # /hold: tools are off and replies are text only until /continue
+        self.tool_log = transcript_view.ToolLog()  # /show: every tool call with its full arguments and result
         try:
             self.temperature = float(config.get("temperature", "0.8"))
         except ValueError:
@@ -1180,6 +1182,7 @@ def on_calls(calls):
     S.turns_this_run += 1
     for call in calls:
         _remember_call_path(call)
+    _log_tool_calls(calls)
     if S.verbose == "off":
         return
     for call in calls:
@@ -1531,7 +1534,24 @@ def _tool_error_lines(result):
     return [Text(f"  ⎿  {result}", style="red")]
 
 
+def _log_tool_calls(calls) -> None:
+    log = getattr(S, "tool_log", None)
+    if log is None:
+        return
+    for call in calls:
+        try:
+            log.called(call.get("name", ""), call.get("arguments"))
+        except Exception:  # noqa: BLE001 -- the log is a convenience; it must never break a turn
+            pass
+
+
 def on_result(name, result):
+    log = getattr(S, "tool_log", None)
+    if log is not None:
+        try:
+            log.finished(name, result)   # the whole result, before any preview cuts it
+        except Exception:  # noqa: BLE001
+            pass
     if S.verbose == "off":
         return
     mode = A.TOOL_SPECS.get(name, {}).get("mode")
@@ -2803,6 +2823,8 @@ COMMAND_SPECS = (
     ("memory", "/memory [on|off|engine|search|add|forget|notify|test|clear]", "Persistent memory across sessions — recalls facts each turn, learns from finished turns", ()),
     ("config", "/config", "Show the active configuration (model, endpoint, paths)", ()),
     ("history", "/history", "Show the current conversation", ()),
+    ("transcript", "/transcript", "Read the whole conversation in a scrollable viewer (PgUp/PgDn, Home/End, / to search)", ()),
+    ("show", "/show [N|last]", "List recent tool calls, or show one call's arguments and whole result", ()),
     ("trace", "/trace [on|off]", "Toggle capturing/printing the step-by-step JSON trace", ()),
     ("verbose", "/verbose [on|off|full]", "Control tool activity detail", ()),
     ("usage", "/usage [off|tokens|full]", "Control post-turn usage summaries", ()),
@@ -2930,6 +2952,11 @@ COMMAND_DETAILS = {
     "tool-selection": "/tool-selection shows the mode; /tool-selection hybrid|full|auto sets how "
                       "many tool schemas are sent to the model each turn. Saved.",
     "save": "/save <file> saves the conversation and the last trace to a JSON file.",
+    "transcript": "/transcript opens the whole conversation, every message and tool result in full, in a "
+                  "full-screen viewer: PgUp/PgDn, Home/End and the arrows scroll, / or Ctrl+F searches (n and N for "
+                  "the next and previous match), q or Esc closes. Without a terminal it prints the text.",
+    "show": "/show lists the recent tool calls with numbers; /show <number> or /show last prints that call's "
+            "arguments and its whole result (the screen only shows a short preview of each).",
     "task": "/task start <goal> starts a durable task that survives restarts; /task resume <id>; "
             "/task end <id>; /task delete <id> removes a task that is not running; "
             "/task output <id> shows its latest answer; /task list.",
@@ -6300,6 +6327,7 @@ def cmd_new(rest):
     S.hold = False
     S.last_trace = None
     S.last_usage = None
+    S.tool_log.clear()
     S.name = name
     _save_active_session()
     console.print(f"[#237dd7]new session[/#237dd7] → {name}")
@@ -6425,6 +6453,7 @@ def cmd_reset(_):
     S.trajectory_state.clear()
     S.hold = False
     S.last_trace = None
+    S.tool_log.clear()
     S.conversation_trace.clear()
     S.trace_path = ""
     S.last_usage = None
@@ -6478,6 +6507,53 @@ def cmd_history(_):
         line = Text(f"{role}: ", style=f"{style} bold")
         line.append(str(content or "")[:1000])
         console.print(line)
+
+
+def cmd_transcript(_):
+    """The whole conversation, in full, in a scrollable viewer."""
+    if not S.messages:
+        console.print("[dim](conversation empty)[/dim]")
+        return
+    text = transcript_view.transcript_text(S.messages)
+    shown = False
+    if sys.stdin is not None and sys.stdin.isatty() and sys.stdout.isatty():
+        shown = transcript_view.page(text, title=f"transcript · {len(S.messages)} messages")
+    if not shown:
+        console.print(Text(text))
+
+
+def cmd_show(rest):
+    """/show lists recent tool calls; /show N or /show last prints one in full."""
+    log = getattr(S, "tool_log", None)
+    arg = (rest or "").strip().lower().lstrip("#")
+    if log is None or log.last() is None:
+        console.print("[dim]no tool calls yet in this session[/dim]")
+        return
+    if not arg:
+        for call in log.recent():
+            line = Text(f"  #{call['n']:<4}", style="#237dd7")
+            line.append(call["name"], style="bold")
+            summary = _tool_summary(call["name"], call.get("arguments"))
+            if summary:
+                line.append(" · ", style="dim")
+                line.append(str(summary))
+            result = call.get("result")
+            line.append(f"  ({len(result):,} chars)" if result is not None else "  (no result)", style="dim")
+            console.print(line)
+        console.print("[dim]/show <number> prints that call's arguments and its whole result[/dim]")
+        return
+    if arg == "last":
+        call = log.last()
+    elif arg.isdigit():
+        call = log.get(int(arg))
+    else:
+        console.print("[dim]usage: /show, /show <number> or /show last[/dim]")
+        return
+    if call is None:
+        console.print(f"[dim]no tool call #{arg} in this session (the last {transcript_view.MAX_CALLS_KEPT} are "
+                      "kept)[/dim]")
+        return
+    console.print(Text(A.strip_untrusted_markers(transcript_view.call_text(call))))
 
 
 def _write_user_export(path, content):
@@ -7655,7 +7731,7 @@ COMMANDS = {
     "new": cmd_new, "sessions": cmd_sessions, "resume": cmd_resume, "restore": cmd_restore, "reset": cmd_reset,
     "hold": cmd_hold, "continue": cmd_continue, "finish": cmd_finish,
     "compact": cmd_compact,
-    "history": cmd_history, "trace": cmd_trace, "reasoning": cmd_reasoning, "thoughts": cmd_thoughts,
+    "history": cmd_history, "transcript": cmd_transcript, "show": cmd_show, "trace": cmd_trace, "reasoning": cmd_reasoning, "thoughts": cmd_thoughts,
     "verbose": cmd_verbose, "usage": cmd_usage, "temp": cmd_temp,
     "maxturns": cmd_maxturns, "tool-selection": cmd_tool_selection, "limits": cmd_limits, "save": cmd_save,
     "memory": cmd_memory,
@@ -10555,7 +10631,7 @@ _SPINNER_COMMANDS = frozenset({"doctor", "dump", "status", "tools", "skills"})
 # that can run tools, start durable tasks, repair/install, or read attachments
 # require the user to release the hold explicitly first.
 _HOLD_COMMANDS = frozenset({"help", "status", "hold", "continue", "finish", "resume", "sessions",
-                            "new", "reset", "history", "trace", "thoughts"})
+                            "new", "reset", "history", "trace", "thoughts", "transcript", "show"})
 
 
 def _refuse_held_execution() -> bool:
