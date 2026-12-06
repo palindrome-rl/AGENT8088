@@ -254,6 +254,10 @@ browser_headless=1
 # initial_completion_cap=16384
 # main_llm_min_tokens=8192
 # thinking_off_max_tokens=8192
+# When an ordinary reply is capped below this many tokens (by the provider's completion limit or the keys above),
+# the user is told once where the limit comes from, and each round's system prompt states the budget so the model
+# keeps its reasoning short and writes large files in parts. 0 turns both off.
+# low_output_warn_tokens=8192
 # How many document chunks `document_read` action=process keeps in flight.
 # Chunk requests are independent, so this multiplies throughput on a large
 # document almost linearly until the provider starts rate-limiting. Raise it
