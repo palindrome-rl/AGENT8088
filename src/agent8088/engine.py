@@ -27,7 +27,7 @@ from agent8088 import (app_check, backend_check, cli_anything, completion as com
                        memory, patching, providers, render_check, routing, secret_scan, testing_support,
                        tool_output,
                        trajectory, web_search, wsl_sandbox, npm_windows, write_checks,
-                       quiet_failures)
+                       quiet_failures, quoted_args)
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -17757,6 +17757,13 @@ def exec_tool(name: str, arguments: str, depth: int = 0) -> str:
     if not isinstance(args, dict):
         return efficiency.tool_error('invalid_arguments', 'Tool arguments must be an object, not a list or scalar.',
                                      'Send an object matching the tool schema.', recoverable=True)
+    # A value the model wrapped in JSON quotes (mode=' "overwrite"', a whole file as one quoted line) is unwrapped
+    # before anything reads it, so the write is not refused and the file does not end up as literal "\n" text.
+    try:
+        args, quoting_note = quoted_args.normalize(name, args)
+    except Exception:  # noqa: BLE001 -- a repair must never stop a call that would otherwise run
+        _log.debug("quoted-argument repair skipped", exc_info=True)
+        quoting_note = ""
     # Durable task runs record intent before a side effect and its result after it.
     # Import lazily so ordinary interactive turns keep the existing dependency graph.
     try:
@@ -17852,6 +17859,8 @@ def exec_tool(name: str, arguments: str, depth: int = 0) -> str:
 
     if flush_note:
         result = f"{result}\n{flush_note}"
+    if quoting_note and not result.startswith(("Error", "{", "ESCALATION_REQUEST")):
+        result = f"{result}\n{quoting_note}"
 
     _remember_escalation(name, args, result)
 
