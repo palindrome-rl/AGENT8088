@@ -10640,6 +10640,17 @@ def _repl_loop():
         S.autosave = False
 
 
+# Bare words that are also ordinary requests to the agent. "continue" names /continue, which only
+# releases a /hold: typed with nothing on hold (after an error, or to keep a task going) it printed
+# "not on hold" and the agent never saw it. With nothing on hold it is sent to the model instead.
+_CHAT_WHEN_NOT_HELD = frozenset({"continue"})
+
+
+def _bare_word_is_chat(line: str) -> bool:
+    """True when a single word that names a command is meant for the agent, not the command."""
+    return line.lower() in _CHAT_WHEN_NOT_HELD and not getattr(S, "hold", False)
+
+
 def _repl_turns():
     while True:
         _print_notices(_mcp_failure_notice())
@@ -10658,7 +10669,8 @@ def _repl_turns():
         # names a command (reset, help, tools, agents, config, …) runs it rather
         # than being sent to the model — so typing 'reset' clears the context
         # instead of making the model ramble about "confirming the clearing".
-        if " " not in line and not line.startswith("/") and line.lower() in COMMANDS:
+        if (" " not in line and not line.startswith("/") and line.lower() in COMMANDS
+                and not _bare_word_is_chat(line)):
             _run_repl_command(COMMANDS[line.lower()], "")
             continue
         if line.startswith("/"):

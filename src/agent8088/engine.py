@@ -19193,6 +19193,14 @@ def _model_failure_reason(error, provider_name: str = "", model_name: str = "") 
     return " ".join(part for part in parts if part)
 
 
+def _is_retryable_model_error(error, provider_name: str = "", model_name: str = "") -> bool:
+    """True when the failed call is one that trying again can fix (a 5xx, a timeout, a rate limit)."""
+    try:
+        return bool(explain_model_error(error, provider_name, model_name).retryable)
+    except Exception:  # noqa: BLE001 -- classifying must never mask the failure
+        return False
+
+
 def _fallback_answer(last_tool_output: str, error, provider_name: str = "",
                      model_name: str = "") -> str:
     """The answer to show when the model call fails after a tool has run.
@@ -19223,6 +19231,10 @@ def _fallback_answer(last_tool_output: str, error, provider_name: str = "",
         pass
     if len(body) > _FALLBACK_EXCERPT_CHARS:
         body = body[:_FALLBACK_EXCERPT_CHARS].rstrip() + "\n[…truncated]"
+    if _is_retryable_model_error(error, provider_name, model_name):
+        # Work had started (a tool ran) and the failure is usually temporary. The conversation is kept,
+        # so a plain "continue" picks the task up where it stopped instead of starting over.
+        reason = f"{reason} The work so far is kept: send \"continue\" to carry on from here."
     return (f"{reason}\n\nBelow is the raw, unsummarised material the last tool "
             f"returned. It has not been read or condensed by the model:\n\n{body}")
 
