@@ -95,6 +95,17 @@ SPINNERS["agent8088_pulse"] = {
 }
 
 
+def _enter_cbreak(fd) -> None:
+    """cbreak mode, with flow control off so Ctrl+S reaches the key watcher instead of freezing the terminal."""
+    tty.setcbreak(fd)
+    try:
+        attrs = termios.tcgetattr(fd)
+        attrs[0] &= ~termios.IXON
+        termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
+    except Exception:  # noqa: BLE001 -- flow control is a nicety; cbreak alone still works
+        pass
+
+
 class EscListener:
     """Watches stdin in raw mode for an ESC keypress without blocking the caller.
 
@@ -102,16 +113,32 @@ class EscListener:
     piped/non-terminal runs behave exactly as before. `triggered` is a threading.Event
     that gets set the moment ESC is seen.
 
+    Every other key goes to TYPEAHEAD (typeahead.py) instead of being thrown away: Enter
+    queues the typed line to run after this task, and Ctrl+X Ctrl+S stops the task like
+    ESC (`send_now` set) so the line runs next.
+
     Windows has no termios: msvcrt polls the console there instead, with no mode
-    switch, because getch() reads key events whatever mode the console is in.
+    switch, because getwch() reads key events whatever mode the console is in.
     """
     def __init__(self):
         self.triggered = threading.Event()
+        self.send_now = False
         self._stop = threading.Event()
         self._thread = None
         self._old_settings = None
         self._active = ((termios is not None or msvcrt is not None)
                         and sys.stdin is not None and sys.stdin.isatty())
+
+    def _typed(self, ch: str) -> bool:
+        """Hand one typed character to TYPEAHEAD; True when it asked to send a line now (the watch then stops)."""
+        try:
+            if TYPEAHEAD.feed(ch) == typeahead.SEND_NOW:
+                self.send_now = True
+                self.triggered.set()
+                return True
+        except Exception:  # noqa: BLE001 -- a typed key must never break the run
+            pass
+        return False
 
     def __enter__(self):
         if not self._active:
@@ -119,7 +146,7 @@ class EscListener:
         try:
             if termios is not None:
                 self._old_settings = termios.tcgetattr(sys.stdin.fileno())
-                tty.setcbreak(sys.stdin.fileno())
+                _enter_cbreak(sys.stdin.fileno())
         except Exception:
             self._active = False
             return self
@@ -130,7 +157,9 @@ class EscListener:
     def _watch(self):
         if termios is None:
             return self._watch_console()
+        import codecs
         fd = sys.stdin.fileno()
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
         while not self._stop.is_set():
             ready, _, _ = select.select([fd], [], [], 0.05)
             if not ready:
@@ -143,22 +172,33 @@ class EscListener:
                     os.read(fd, 1)
                 self.triggered.set()
                 return
+            for text in decoder.decode(ch):
+                if self._typed(text):
+                    return
 
     def _watch_console(self):
+        # getwch() gives the typed character itself (any language); getch() is the fallback.
+        read_key = getattr(msvcrt, "getwch", None) or msvcrt.getch
         while not self._stop.is_set():
             if not msvcrt.kbhit():
                 self._stop.wait(0.05)
                 continue
-            ch = msvcrt.getch()
-            if ch == b"\x1b":
+            ch = read_key()
+            if isinstance(ch, bytes):
+                ch = ch.decode("latin-1")
+            if ch == "\x1b":
                 self.triggered.set()
                 return
-            # Arrow and function keys arrive as two bytes, b"\xe0" or b"\x00" and
-            # then a code, and the code can be ESC (Alt+] is b"\x00\x1b"). Read it
+            # Arrow and function keys arrive as two parts, "\xe0" or "\x00" and
+            # then a code, and the code can be ESC (Alt+] is "\x00\x1b"). Read it
             # now so it is never taken for a key of its own. kbhit() already sees
-            # the pending half, so a lone b"\xe0" typed as a character can't block.
-            if ch in (b"\x00", b"\xe0") and msvcrt.kbhit():
-                msvcrt.getch()
+            # the pending half, so a lone "\xe0" typed as a character can't block.
+            if ch in ("\x00", "\xe0"):
+                if msvcrt.kbhit():
+                    read_key()
+                continue
+            if self._typed(ch):
+                return
 
     def __exit__(self, *exc):
         if not self._active:
@@ -204,7 +244,7 @@ class EscListener:
             try:
                 if termios is not None:
                     self._old_settings = termios.tcgetattr(sys.stdin.fileno())
-                    tty.setcbreak(sys.stdin.fileno())
+                    _enter_cbreak(sys.stdin.fileno())
             except Exception:
                 # Terminal is gone (prompt closed the tty, or stdin was
                 # replaced). Stay inactive rather than half-owning stdin.
@@ -239,6 +279,9 @@ class _StatusLine:
             host = A.browser_status()
             if host:
                 grid.add_row(Text(""), Text(f"visiting {host}", style="dim"))
+        typed = TYPEAHEAD.status() if self.interruptible else ""
+        if typed:
+            grid.add_row(Text(""), Text(typed, style="#237dd7"))
         yield grid
 
 
@@ -268,7 +311,13 @@ from agent8088 import engine as A
 from agent8088 import fusion
 from agent8088 import secret_scan
 from agent8088 import searxng_provision
+from agent8088 import typeahead
 from agent8088.logging_setup import configure_logging
+
+# Keys typed while a task runs (typeahead.py): queued lines run after it, a half-typed one starts the next prompt.
+TYPEAHEAD = typeahead.TypeAhead()
+# After an ESC, what had been typed or queued comes back here, in the next prompt, to edit or send.
+_next_prompt_text = ""
 
 
 # ---------------------------------------------------------------------------
@@ -2713,7 +2762,11 @@ def do_chat(query):
         partial = stream.prose_text().strip()
         if partial:
             render_answer(partial)
-        console.print(f"[dim]⏹ interrupted · {elapsed:.1f}s[/dim]")
+        if getattr(esc, "send_now", False):
+            console.print(f"[dim]⏹ stopped to send your message · {elapsed:.1f}s[/dim]")
+        else:
+            console.print(f"[dim]⏹ interrupted · {elapsed:.1f}s[/dim]")
+            _hand_back_typed()
         S.last_usage = {"seconds": elapsed, "tokens": tokens_ref[0], "interrupted": True}
         _record_trace(query, trace, elapsed, interrupted=True)
         _after_turn_plan_state()
@@ -2982,6 +3035,9 @@ def cmd_help(_):
     for command in command_catalog():
         t.add_row(command["usage"], command["description"])
     console.print(t)
+    console.print(Text("While a task runs: type the next message and press Enter to queue it (it runs when the task "
+                       "ends); Ctrl+X then Ctrl+S stops the task and sends it now; ESC stops the task and puts what "
+                       "you typed back in the prompt.", style="dim"))
 
 
 def _summarize_tool_description(description: str) -> str:
@@ -7937,7 +7993,22 @@ def _read_line():
         reserve_space_for_menu=6,
         pre_run=_schedule_initial_prompt_repaint,
         history=_prompt_history,
+        default=_take_prompt_start(),
     )
+
+
+def _hand_back_typed() -> None:
+    """After an ESC nothing typed during the task runs by itself: it comes back in the next prompt instead."""
+    global _next_prompt_text
+    _next_prompt_text = TYPEAHEAD.recall_all()
+
+
+def _take_prompt_start() -> str:
+    """What the next prompt starts with: the text an ESC handed back, else a line half typed during the last task."""
+    global _next_prompt_text
+    text, _next_prompt_text = _next_prompt_text, ""
+    partial = TYPEAHEAD.take_partial()
+    return " ".join(part for part in (text, partial) if part)
 
 
 def _completer(text, state):
@@ -10644,11 +10715,17 @@ def _repl_turns():
     while True:
         _print_notices(_mcp_failure_notice())
         _print_capability_changes()
-        try:
-            line = _read_line().strip()
-        except (EOFError, KeyboardInterrupt):
-            console.print("\n[dim]bye[/dim]")
-            break
+        queued = TYPEAHEAD.pop_line()
+        if queued:
+            console.print(Text.assemble(("8088", "bold #237dd7"), (" › ", "#237dd7"), (queued, ""),
+                                        ("  (typed while the last task ran)", "dim")))
+            line = queued.strip()
+        else:
+            try:
+                line = _read_line().strip()
+            except (EOFError, KeyboardInterrupt):
+                console.print("\n[dim]bye[/dim]")
+                break
         if not line:
             continue
         if line in _EXIT_WORDS:
