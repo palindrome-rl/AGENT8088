@@ -712,6 +712,9 @@ NOT_STARTED_ASKS = max(0, _config_int("max_not_started_asks", 2))
 # Times a reply that would end the run may be sent back because the request names a kind of file as a deliverable
 # ("one HTML file", "the SVG as its own file") and no such file exists yet. Bounded, and outside the completion budget.
 MISSING_KIND_ASKS = max(0, _config_int("max_missing_deliverable_asks", 2))
+# Times an empty reply may be sent back, outside the completion budget, while a file the request names is missing or empty.
+# Without it a run whose budget is spent ends on the empty reply with the deliverable unwritten. 0 turns it off.
+EMPTY_RESCUES = max(0, _config_int("max_empty_rescues", 2))
 # The parts of a request are checked against what the run delivered. With this on, a
 # paragraph that states three or more requirements builds a checklist too, and a part
 # that asks for something to be built counts as done only when the delivered files show
@@ -24304,6 +24307,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
     empty_retries = 0    # times the model returned no answer (reasoning-only turn)
     not_started_asks = 0  # times a reply before any tool call was sent back to start the work
     missing_kind_asks = 0  # times a would-be final reply was sent back because a named kind of file does not exist
+    empty_rescues = 0    # times an empty reply was sent back because a named file is missing or empty
     length_retries = 0   # consecutive token-limited calls; incomplete, never executed
     last_call_tokens = 0  # completion tokens of the last call that finished normally
     recent_call_tokens = []  # the last few, for the adaptive first-call cap
@@ -25238,6 +25242,23 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                         trajectory.progress_mark(), "the model returned an empty reply")
                 else:
                     retry_empty = empty_retries < 1
+            # The deliverable the request names is still missing or empty. The reminder then names the file. When the
+            # retries above are spent or refused, ending here would hand back nothing, so ask again, a bounded number
+            # of times and outside the completion budget.
+            empty_rescue_files: list = []
+            if (not answer and not forcing and not unknown and trajectory is not None
+                    and depth == 0 and seen_signatures and round_allowed_tools
+                    and not answer_asked and PERMISSION_MODE != "plan-only"
+                    and (retry_empty or empty_rescues < EMPTY_RESCUES)
+                    and completion_checks.asks_for_work(request_text)):
+                try:
+                    empty_rescue_files = (_missing_required_files(trajectory, "", request_text)
+                                          + [k.upper() + " file" for k in _missing_output_kinds(trajectory, request_text)])
+                except Exception as exc:  # noqa: BLE001 -- a check that cannot run must never stop a reply from being taken
+                    _log.warning("empty-reply file check failed to run: %s", exc)
+                if empty_rescue_files and not retry_empty:
+                    empty_rescues += 1
+                    retry_empty = True
             if retry_empty:
                 empty_retries += 1
                 # The call finished with nothing to act on, usually because the
@@ -25246,7 +25267,10 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                 thinking_off_retry = True
                 if on_result:
                     on_result("error", "No answer produced — asking the model to respond.")
-                if work_pending or (not seen_signatures and round_allowed_tools
+                if empty_rescue_files:
+                    messages.append(_harness_turn(completion_checks.empty_with_missing_ask(empty_rescue_files, empty_retries)
+                                                  + (completion_checks.lost_reply_note(lost_tokens) if lost_tokens else "")))
+                elif work_pending or (not seen_signatures and round_allowed_tools
                                     and completion_checks.asks_for_work(request_text)):
                     # Mid-task an empty reply is a stall, not a finish: ask to carry on. So is one before any tool has
                     # run on a request for work: "do not call any tools" there ends the run with nothing done.
