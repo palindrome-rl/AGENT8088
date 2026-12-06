@@ -22346,6 +22346,33 @@ def _looks_like_tool_call(text: str) -> bool:
 _DROPPED_TOOL_OUTPUT = "[older tool output removed to fit the model's context window]"
 
 
+def _compaction_failure_text(exc) -> str:
+    """A short, plain reason for a failed summary call, for the user's notice."""
+    try:
+        from agent8088.errors import short_message
+        text = short_message(exc)
+    except Exception:  # noqa: BLE001
+        text = str(exc)
+    text = " ".join(str(text or type(exc).__name__).split())
+    return text if len(text) <= 100 else text[:97] + "..."
+
+
+def _compaction_notice(compacted: bool, failure: str, trimmed: int, before: int, after: int, window: int,
+                       retry_turns: int) -> str:
+    """The one line the user sees when the conversation was compacted, or compaction failed.
+
+    Auto-compaction used to happen, or fail, silently: only the log said so, and a long run on a slow server could
+    keep failing to summarise with nothing on screen."""
+    sizes = f"{before:,} → {after:,} tokens" + (f" of {window:,}" if window else "")
+    if compacted:
+        return f"Context compacted: older messages summarized ({sizes})."
+    why = failure or "the summary failed"
+    if trimmed:
+        return (f"Context compaction failed ({why}); trimmed {trimmed} old tool output"
+                f"{'s' if trimmed != 1 else ''} instead ({sizes}). The summary is tried again in {retry_turns} turns.")
+    return f"Context compaction failed ({why}); it is tried again in {retry_turns} turns ({sizes})."
+
+
 def _drop_old_tool_output(messages: list[dict], keep: int = 2, head_chars: int = 300) -> int:
     """Cut every long tool result except the last `keep` messages to its head.
 
@@ -24641,6 +24668,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
             # server), and retrying it every turn burns the run's clock for
             # nothing when the very next turn would have failed the same way.
             compacted = False
+            failure = ""
             try:
                 compacted = compact_messages(
                     messages, completion_client=loop_client,
@@ -24650,22 +24678,38 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                     _log.info("auto-compacted conversation at turn %d (%d%% threshold)",
                               turn, COMPACTION_THRESHOLD_PCT)
                 else:
+                    failure = "the summary came back empty"
                     _log.warning("auto-compaction failed at turn %d: empty summary", turn)
             except Exception as exc:
+                failure = _compaction_failure_text(exc)
                 _log.warning("auto-compaction failed at turn %d: %s", turn, exc)
             # A failed summary is not retried on the very next turn: each try
             # re-reads the whole older conversation, which on a slow server
             # costs minutes, and the same input would most likely fail again.
+            # Until then the context still has to shrink: old tool output, the bulk of a long run, is cut to its
+            # head without a model call, so the next requests fit instead of growing toward the window.
+            trimmed = 0
             if not compacted:
                 compaction_retry_turn = turn + COMPACTION_RETRY_TURNS
+                try:
+                    trimmed = _drop_old_tool_output(messages, keep=COMPACTION_KEEP_MESSAGES)
+                except Exception:  # noqa: BLE001 -- the fallback must never break the turn
+                    _log.debug("tool-output trim after a failed compaction skipped", exc_info=True)
             elif COMPACTION_COOLDOWN_TURNS:
                 compaction_cooldown_turn = turn + COMPACTION_COOLDOWN_TURNS
+            tokens_after = _estimate_tokens(
+                _estimate_context_chars(messages, round_system_prompt or "")
+                + _sent_tool_schema_chars(round_tools_def, loop_provider))
+            notice = _compaction_notice(compacted, failure, trimmed, context_tokens_estimate, tokens_after,
+                                        turn_context_window, COMPACTION_RETRY_TURNS)
+            if on_result and notice:
+                on_result("error", notice)
             if trace is not None:
                 trace.append({"turn": turn, "type": "compaction", "ok": compacted,
                               "tokens_before": context_tokens_estimate,
-                              "tokens_after": _estimate_tokens(
-                                  _estimate_context_chars(messages, round_system_prompt or "")
-                                  + _sent_tool_schema_chars(round_tools_def, loop_provider))})
+                              "tokens_after": tokens_after,
+                              **({"failure": failure} if failure else {}),
+                              **({"trimmed_tool_outputs": trimmed} if trimmed else {})})
         if trajectory is not None and TASK_STATE_DELIVERY == "history":
             # After any compaction above, so a summary that dropped the earlier notes is followed by a fresh full one.
             if state_notes.deliver(messages, trajectory) and trace is not None:
