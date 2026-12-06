@@ -396,3 +396,47 @@ def test_a_request_that_names_no_kind_of_file_is_not_asked(eng, monkeypatch, tmp
     ], tool=failing_then_ok([]))
     run(eng, "Write some notes about the plan.", script)
     assert not script.nudges("no such file has been written yet"), script.sent
+
+
+# --- an empty reply while a named file is missing or empty --------------------------------------
+
+
+def test_an_empty_reply_with_an_empty_named_file_is_sent_back_naming_it(eng, monkeypatch, tmp_path):
+    """The run wrote report.md with nothing in it, then went quiet. It is asked for the file by name, and once
+    the file has content the run ends normally."""
+    script = Script(eng, monkeypatch, [
+        _call("write_file", filename="report.md", content=""),
+        "",
+        "",
+        _call("write_file", filename="report.md", content="# Status - all good."),
+        "The report is in report.md.",
+    ], tool=failing_then_ok([]))
+    answer = run(eng, "Write a short status report and save it as report.md.", script)
+    asks = script.nudges("is still missing or empty")
+    assert asks and "report.md" in asks[0], script.sent
+    assert answer.startswith("The report is in report.md")
+
+
+def test_the_empty_reply_file_ask_adds_at_most_two_asks(eng, monkeypatch, tmp_path):
+    """The extra asks come on top of the budgeted retries, two at most, and the run still ends honestly."""
+    def count(rescues):
+        monkeypatch.setattr(eng, "EMPTY_RESCUES", rescues)
+        script = Script(eng, monkeypatch, [
+            _call("write_file", filename="report.md", content=""),
+            "",
+        ], tool=failing_then_ok([]))
+        answer = run(eng, "Write a short status report and save it as report.md.", script)
+        assert "wasn't able to produce an answer" in answer
+        return len(script.nudges("is still missing or empty"))
+    assert count(2) - count(0) == 2
+
+
+def test_an_empty_reply_with_the_file_in_place_gets_no_file_ask(eng, monkeypatch, tmp_path):
+    script = Script(eng, monkeypatch, [
+        _call("write_file", filename="report.md", content="# Status - all good."),
+        "",
+        "Done, the report is saved.",
+    ], tool=failing_then_ok([]))
+    run(eng, "Write a short status report and save it as report.md.", script)
+    assert not script.nudges("is still missing or empty"), script.sent
+

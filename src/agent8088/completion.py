@@ -1638,6 +1638,19 @@ def empty_reply_ask(attempt: int, hint: str = "") -> str:
             "if you cannot go on, say in one plain sentence what is stopping you and finish.")
 
 
+def empty_with_missing_ask(files, attempt: int) -> str:
+    """The reminder after an empty reply when a file the request names is still missing or empty.
+
+    A run that goes quiet with its deliverable unwritten ends with nothing, so this names the file and asks for one small
+    write. The second asks for less, and neither is a request for a final answer."""
+    names = ", ".join(str(f) for f in list(files)[:3])
+    if attempt <= 1:
+        return (f"Your last reply was empty, and {names} is still missing or empty. Write it now with one tool call, "
+                "then check it. Do not think out loud first.")
+    return (f"Your last {attempt} replies were empty, and {names} is still missing or empty. Make one very small write_file "
+            "call now (under about 30 lines) that creates it, and add the rest later with mode=\"append\".")
+
+
 def lost_reply_note(tokens: int) -> str:
     """Added to the reminder after an empty reply that the server nevertheless counted as thousands of generated tokens.
 
