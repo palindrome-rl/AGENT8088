@@ -3702,6 +3702,51 @@ def _cap_in_force(initial_cap: int, completion_limit: int, *, profile_set: bool,
     return completion_limit, "the model's completion limit"
 
 
+# Below this many tokens per reply, a thinking model spends most of a reply reasoning and a whole source file
+# does not fit: the run sees cut-off after cut-off. The user is told once, with where the limit comes from, and
+# every round's system prompt states the budget so the model keeps its reasoning short and writes in parts.
+# 0 turns both off.
+LOW_OUTPUT_TOKENS = max(0, _config_int("low_output_warn_tokens", 8192))
+# Roughly how many characters of code fit in one token, for the size the model is told it can write per call.
+_CHARS_PER_TOKEN = 3
+
+
+def _low_output_fix(source: str, provider_name: str) -> str:
+    """What raises the limit, for where it came from."""
+    if source == "initial_completion_cap in config":
+        return "raise or remove initial_completion_cap in config.txt"
+    name = provider_name or "<provider>"
+    return (f"if the server allows longer replies, set provider.{name}.max_completion_tokens (or /limits); "
+            "otherwise raise the server's own output limit")
+
+
+def _report_output_limit(cap: int, source: str, provider_name: str, model_name: str) -> None:
+    """capabilities.OUTPUT: degraded while the cap an ordinary reply gets is below LOW_OUTPUT_TOKENS."""
+    try:
+        if not LOW_OUTPUT_TOKENS or not cap or cap >= LOW_OUTPUT_TOKENS:
+            capabilities.report(capabilities.OUTPUT, active=f"{cap:,} tokens per reply" if cap else "",
+                                preferred="", state=capabilities.OK)
+            return
+        capabilities.report(
+            capabilities.OUTPUT, active=f"{cap:,} tokens per reply ({source})", preferred="",
+            state=capabilities.DEGRADED,
+            reason=f"replies from {model_name or 'the model'} are cut off after {cap:,} tokens ({source})",
+            impact="long reasoning and whole-file writes are cut off and retried; large files go in parts",
+            fix=_low_output_fix(source, provider_name), model_note="")
+    except Exception:  # noqa: BLE001 -- a report must never break a turn
+        _log.debug("output limit report failed", exc_info=True)
+
+
+def _output_budget_prompt(cap: int) -> str:
+    """The system-prompt line that tells the model its per-reply budget, or "" when the budget is not low."""
+    if not LOW_OUTPUT_TOKENS or not cap or cap >= LOW_OUTPUT_TOKENS:
+        return ""
+    part_kb = max(1, (cap * _CHARS_PER_TOKEN) // 2 // 1024)
+    return (f"\n\nOutput budget: each of your replies is cut off after about {cap:,} tokens, reasoning included. "
+            "Keep your reasoning short and do not draft file contents in it. Write any file longer than about "
+            f"{part_kb} KB in parts: the first part with write_file, then each further part with mode=\"append\".")
+
+
 def _warn_cap_below_profile(model: str, cap: int, source: str, profile) -> None:
     """Log once when the cap in force is below what the model profile allows, and why."""
     if profile is None or not cap or cap >= profile.thinking_cap:
@@ -24617,6 +24662,16 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                                 profile_set=True, config_set=_INITIAL_CAP_SET)
             _warn_cap_below_profile(str(loop_model or MODEL_NAME), cap_now, cap_source, output_profile)
             cap_line = f"{profile_line}; cap in force {cap_now} ({cap_source})"
+        # The cap an ordinary reply really gets, profile or not: a low one is shown to the user once and stated to
+        # the model in this round's system prompt, so it writes in parts instead of being cut off again and again.
+        ordinary_cap, ordinary_source = _cap_in_force(initial_cap, turn_completion_limit,
+                                                      profile_set=output_profile is not None,
+                                                      config_set=_INITIAL_CAP_SET)
+        _report_output_limit(ordinary_cap, ordinary_source, loop_provider or ACTIVE_PROVIDER or DEFAULT_PROVIDER or "",
+                             str(loop_model or MODEL_NAME))
+        budget_line = _output_budget_prompt(ordinary_cap)
+        if budget_line and isinstance(round_system_prompt, str):
+            round_system_prompt += budget_line
         if output_profile is not None and trace is not None and profile_traced != cap_line:
             profile_traced = cap_line
             detected = _OUTPUT_PROFILE_SEEN.get(str(loop_model or MODEL_NAME), (None, ""))[0]
