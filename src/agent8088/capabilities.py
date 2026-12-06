@@ -45,9 +45,10 @@ OCR = "ocr"
 DOCUMENTS = "documents"
 GATEWAY = "gateway"
 INSTALL = "install"
+OUTPUT = "output"
 
 NAMES = (SEARCH, MEMORY, MEMORY_EMBED, SANDBOX, SANDBOX_NETWORK, SANDBOX_CHILDREN, BROWSER, MODEL, CONTEXT, MCP,
-         OCR, DOCUMENTS, GATEWAY, INSTALL)
+         OCR, DOCUMENTS, GATEWAY, INSTALL, OUTPUT)
 
 # Human labels for tables and notices. Unknown names fall back to the name.
 LABELS = {
@@ -55,7 +56,7 @@ LABELS = {
     SANDBOX: "sandbox", SANDBOX_NETWORK: "sandbox network",
     SANDBOX_CHILDREN: "sandbox child processes", BROWSER: "browser", MODEL: "model", CONTEXT: "context",
     MCP: "MCP", OCR: "OCR", DOCUMENTS: "documents", GATEWAY: "gateway",
-    INSTALL: "install",
+    INSTALL: "install", OUTPUT: "output limit",
 }
 
 # Capabilities the agent cannot work without. /doctor reports these as "fail"
