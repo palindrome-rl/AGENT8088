@@ -68,6 +68,12 @@ max_turns=400
 # dynamic_turns_ceiling_multiplier=3
 # Rounds granted per extension once progress is shown.
 # dynamic_turns_extension=5
+# /goal <text> runs one turn after another until the harness verdict says VERIFIED. It stops after
+# goal_max_rounds turns or goal_max_minutes, after goal_max_provider_errors provider errors in a row
+# (it waits 30 s, 60 s, ... up to 5 min between them), or on ESC.
+# goal_max_rounds=12
+# goal_max_minutes=180
+# goal_max_provider_errors=6
 #
 # These bound ROUNDS. The separate wall-clock/token/cost ceilings bound what
 # those rounds may consume, and raising max_turns does not raise them:
@@ -254,6 +260,10 @@ browser_headless=1
 # initial_completion_cap=16384
 # main_llm_min_tokens=8192
 # thinking_off_max_tokens=8192
+# When an ordinary reply is capped below this many tokens (by the provider's completion limit or the keys above),
+# the user is told once where the limit comes from, and each round's system prompt states the budget so the model
+# keeps its reasoning short and writes large files in parts. 0 turns both off.
+# low_output_warn_tokens=8192
 # How many document chunks `document_read` action=process keeps in flight.
 # Chunk requests are independent, so this multiplies throughput on a large
 # document almost linearly until the provider starts rate-limiting. Raise it
