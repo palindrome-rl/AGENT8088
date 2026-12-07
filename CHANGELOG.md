@@ -8,6 +8,14 @@ All notable changes to Agent8088 are recorded here. The format follows
 
 ### Fixed
 
+- A staged build was ended after its first passing check. The post-check cap counts rounds with no write once a check
+  of changed work passes, so a model that then read state to debug the next step ran out of rounds with most of the
+  request unbuilt, was told "Checks are complete", and often reported that a turn budget had run out. While a part of
+  the request is not addressed or a check is failing, those rounds are no longer counted. Only
+  `post_check_open_ceiling_turns` (default 60) rounds in a row with no write and no part finished get a nudge, which
+  names the open parts, asks the model to continue or answer, and says nothing about the checks being complete.
+  Finished work is wrapped up as before, and repeated or failing calls are still ended by the stall watch.
+  `post_check_gate_open_work=0` restores the old count.
 - Models without native tool calling (local Ollama by default) were refused with "The conversation exceeds the
   available context" before the first request, even with a 16k context. The prompt-size check counted the tool
   list twice: once in the system prompt, where it is sent, and again as JSON schemas, which are not sent. A
