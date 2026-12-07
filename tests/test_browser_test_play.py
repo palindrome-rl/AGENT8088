@@ -114,7 +114,7 @@ def _failed(report):
     ({"drag": [1, 2]}, "needs two points"),
     ({"drag": "#a", "to": [1, 2]}, "needs two points"),
     ({"type": ""}, "non-empty string"),
-    ({"hold": "ArrowUp", "ms": 60000}, "at most 5000"),
+    ({"hold": "ArrowUp", "ms": 60001}, "at most 60000"),
     ({"hold": "ArrowUp", "ms": "long"}, "whole number of milliseconds"),
     ({"keydown": 5}, "non-empty string"),
     ({"press": "a", "times": 0}, "from 1 to 50"),

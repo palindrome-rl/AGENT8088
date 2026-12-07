@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+import statistics
 from datetime import datetime
 from pathlib import Path
 
@@ -309,6 +310,82 @@ def _rate(numerator: int, denominator: int):
     return numerator / denominator if denominator else None
 
 
+def _mean(values: list):
+    return sum(values) / len(values) if values else None
+
+
+def _in_start_order(results: list) -> list:
+    return sorted(results, key=lambda r: str(r.get("started") or ""))
+
+
+# Fewer runs per task than this and a few points of difference are inside the run-to-run spread: the same build and
+# model can pass a task in one round and fail it in the next.
+MIN_ROUNDS = 3
+
+
+def _task_scores(results: list) -> dict:
+    """{task: [grader score of each graded run, in start order]}."""
+    scores: dict = {}
+    for result in _in_start_order([r for r in results if outcome(r) != "ungraded"]):
+        scores.setdefault(str(result.get("task")), []).append(float(result["grader"].get("score") or 0))
+    return scores
+
+
+def rounds(results: list) -> dict:
+    """How many times each task ran, and how much the mean score moved from one round to the next.
+
+    Round k is each task's k-th graded run, in start order. Only complete rounds count, ones in which every task ran,
+    so every round mean covers the same tasks. The spread is the sample standard deviation of those means: a change
+    smaller than it is not a measured change."""
+    scores = _task_scores(results)
+    counts = [len(s) for s in scores.values()]
+    complete = min(counts) if counts else 0
+    means = [sum(s[k] for s in scores.values()) / len(scores) for k in range(complete)]
+    return {
+        "tasks": len(scores),
+        "min_runs": complete,
+        "max_runs": max(counts) if counts else 0,
+        "round_means": means,
+        "spread": statistics.stdev(means) if len(means) >= 2 else None,
+    }
+
+
+def _baseline_task_means(baseline: dict) -> dict:
+    """{task: (mean score, graded runs)} from a saved summary, joining a task's groups (one per model label)."""
+    totals: dict = {}
+    for key, group in (baseline.get("groups") or {}).items():
+        graded = int(group.get("graded") or 0)
+        if not graded or group.get("mean_score") is None:
+            continue
+        task = key.split(" | ", 1)[0]
+        score, runs = totals.get(task, (0.0, 0))
+        totals[task] = (score + float(group["mean_score"]) * graded, runs + graded)
+    return {task: (score / runs, runs) for task, (score, runs) in totals.items()}
+
+
+def paired(results: list, baseline: dict) -> dict:
+    """Each task's mean grader score now against the baseline's, task by task.
+
+    Comparing task by task keeps an easy task that only one side ran from moving the average. Tasks are matched by
+    name only: the model label in a profile can change between builds while the served model stays the same."""
+    now = _task_scores(results)
+    then = _baseline_task_means(baseline)
+    rows = []
+    for task in sorted(set(now) & set(then)):
+        mean_now = sum(now[task]) / len(now[task])
+        rows.append({"task": task, "then": then[task][0], "now": mean_now, "delta": mean_now - then[task][0],
+                     "runs_then": then[task][1], "runs_now": len(now[task])})
+    deltas = [row["delta"] for row in rows]
+    return {
+        "rows": rows,
+        "better": sum(d > 1e-9 for d in deltas),
+        "worse": sum(d < -1e-9 for d in deltas),
+        "same": sum(abs(d) <= 1e-9 for d in deltas),
+        "mean_delta": _mean(deltas),
+        "only_now": sorted(set(now) - set(then)),
+    }
+
+
 def _group(results: list) -> dict:
     graded = [r for r in results if outcome(r) != "ungraded"]
     passed = [r for r in graded if r["grader"]["passed"]]
@@ -330,8 +407,13 @@ def _group(results: list) -> dict:
         "no_answer_rate": _rate(sum(outcome(r) == "no_answer" for r in graded), len(graded)),
         "input_tokens": sum(int(r.get("input_tokens") or 0) for r in results),
         "output_tokens": sum(int(r.get("output_tokens") or 0) for r in results),
+        # Per run, so sets of different sizes compare: the totals grow with the number of runs.
+        "input_tokens_per_run": _mean([int(r.get("input_tokens") or 0) for r in results]),
         "cost_usd": sum(costs) if costs else None,
         "elapsed_sec": sum(float(r.get("elapsed_sec") or 0) for r in results),
+        "elapsed_sec_per_run": _mean([float(r.get("elapsed_sec") or 0) for r in results]),
+        # In start order, so a later summary can measure the spread between runs of the same task.
+        "scores": [float(r["grader"].get("score") or 0) for r in _in_start_order(graded)],
         "compactions": sum(int(r.get("compactions") or 0) for r in results),
         "success_after_compaction": f"{sum(r['grader']['passed'] for r in compacted)}/{len(compacted)}",
         "recoveries": sum(sum((r.get("recoveries") or {}).values()) for r in results),

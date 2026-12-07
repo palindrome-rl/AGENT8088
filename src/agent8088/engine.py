@@ -26,7 +26,8 @@ from agent8088 import (app_check, backend_check, cli_anything, completion as com
                        documents, efficiency, local_models,
                        memory, patching, providers, render_check, routing, secret_scan, testing_support,
                        tool_output,
-                       trajectory, web_search, wsl_sandbox, npm_windows, write_checks)
+                       trajectory, web_search, wsl_sandbox, npm_windows, write_checks,
+                       quiet_failures, quoted_args)
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -708,6 +709,12 @@ MAX_COMPLETION_CONTINUATIONS = max(0, _config_int(
 # Times a request that asks for work may be sent back to start it when no tool has run yet and the reply is
 # empty or only says what comes next. Outside the completion budget: nothing has been done to check.
 NOT_STARTED_ASKS = max(0, _config_int("max_not_started_asks", 2))
+# Times a reply that would end the run may be sent back because the request names a kind of file as a deliverable
+# ("one HTML file", "the SVG as its own file") and no such file exists yet. Bounded, and outside the completion budget.
+MISSING_KIND_ASKS = max(0, _config_int("max_missing_deliverable_asks", 2))
+# Times an empty reply may be sent back, outside the completion budget, while a file the request names is missing or empty.
+# Without it a run whose budget is spent ends on the empty reply with the deliverable unwritten. 0 turns it off.
+EMPTY_RESCUES = max(0, _config_int("max_empty_rescues", 2))
 # The parts of a request are checked against what the run delivered. With this on, a
 # paragraph that states three or more requirements builds a checklist too, and a part
 # that asks for something to be built counts as done only when the delivered files show
@@ -3693,6 +3700,51 @@ def _cap_in_force(initial_cap: int, completion_limit: int, *, profile_set: bool,
             return initial_cap, "initial_completion_cap in config"
         return initial_cap, "model profile" if profile_set else "context window"
     return completion_limit, "the model's completion limit"
+
+
+# Below this many tokens per reply, a thinking model spends most of a reply reasoning and a whole source file
+# does not fit: the run sees cut-off after cut-off. The user is told once, with where the limit comes from, and
+# every round's system prompt states the budget so the model keeps its reasoning short and writes in parts.
+# 0 turns both off.
+LOW_OUTPUT_TOKENS = max(0, _config_int("low_output_warn_tokens", 8192))
+# Roughly how many characters of code fit in one token, for the size the model is told it can write per call.
+_CHARS_PER_TOKEN = 3
+
+
+def _low_output_fix(source: str, provider_name: str) -> str:
+    """What raises the limit, for where it came from."""
+    if source == "initial_completion_cap in config":
+        return "raise or remove initial_completion_cap in config.txt"
+    name = provider_name or "<provider>"
+    return (f"if the server allows longer replies, set provider.{name}.max_completion_tokens (or /limits); "
+            "otherwise raise the server's own output limit")
+
+
+def _report_output_limit(cap: int, source: str, provider_name: str, model_name: str) -> None:
+    """capabilities.OUTPUT: degraded while the cap an ordinary reply gets is below LOW_OUTPUT_TOKENS."""
+    try:
+        if not LOW_OUTPUT_TOKENS or not cap or cap >= LOW_OUTPUT_TOKENS:
+            capabilities.report(capabilities.OUTPUT, active=f"{cap:,} tokens per reply" if cap else "",
+                                preferred="", state=capabilities.OK)
+            return
+        capabilities.report(
+            capabilities.OUTPUT, active=f"{cap:,} tokens per reply ({source})", preferred="",
+            state=capabilities.DEGRADED,
+            reason=f"replies from {model_name or 'the model'} are cut off after {cap:,} tokens ({source})",
+            impact="long reasoning and whole-file writes are cut off and retried; large files go in parts",
+            fix=_low_output_fix(source, provider_name), model_note="")
+    except Exception:  # noqa: BLE001 -- a report must never break a turn
+        _log.debug("output limit report failed", exc_info=True)
+
+
+def _output_budget_prompt(cap: int) -> str:
+    """The system-prompt line that tells the model its per-reply budget, or "" when the budget is not low."""
+    if not LOW_OUTPUT_TOKENS or not cap or cap >= LOW_OUTPUT_TOKENS:
+        return ""
+    part_kb = max(1, (cap * _CHARS_PER_TOKEN) // 2 // 1024)
+    return (f"\n\nOutput budget: each of your replies is cut off after about {cap:,} tokens, reasoning included. "
+            "Keep your reasoning short and do not draft file contents in it. Write any file longer than about "
+            f"{part_kb} KB in parts: the first part with write_file, then each further part with mode=\"append\".")
 
 
 def _warn_cap_below_profile(model: str, cap: int, source: str, profile) -> None:
@@ -7788,6 +7840,53 @@ def _turn_limit_reason(limit: int) -> str:
             "with /maxturns, or max_turns in config.txt")
 
 
+_TIMEOUT_AFTER_RE = re.compile(r"Command timed out after (\d+)s")
+
+
+def _timeout_seconds(value) -> int | None:
+    """A per-call timeout as whole seconds: 300, "300" and 300.0 all count. Anything else is None, and the
+    tool's default is used, as before."""
+    if isinstance(value, bool):
+        return None
+    try:
+        seconds = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return int(seconds) if seconds >= 1 and seconds == seconds and seconds != float("inf") else None
+
+
+# Commands that run until stopped: a dev or file server, an app server, a watcher. A larger timeout only makes the
+# model wait longer for them; they belong in service_start.
+_SERVER_COMMAND_RE = re.compile(
+    r"(?:\bhttp\.server\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|start|serve|preview|watch)\b|\bvite\b"
+    r"|\bnext\s+(?:dev|start)\b|\b(?:live-server|http-server|nodemon|uvicorn|gunicorn|hypercorn)\b"
+    r"|\bflask\s+run\b|\bmanage\.py\s+runserver\b|\brails\s+s(?:erver)?\b|\bphp\s+-S\b|(?:^|\s)--watch\b"
+    r"|(?:^|[\s;&|(])serve(?:\s|$)|\bnode\s+\S*server\S*\.(?:c|m)?js\b)", re.IGNORECASE)
+
+
+def _shell_timeout_hint(result: str, command: str = "") -> str:
+    """One line after an execute_shell timeout, before the repeated-timeout note takes over.
+
+    The per-call timeout used to be named only after several timeouts in one turn; by then a model had often
+    restarted the command in the background and spent its turns polling a log. A build, install or test still at
+    work can instead be rerun with a longer limit, so the first timeout says so, and says when the limit is already
+    the most one command may take. A server never finishes, so for one the line points at service_start instead:
+    "still working" is true of a server too, and a longer timeout would only hold the run for longer."""
+    match = _TIMEOUT_AFTER_RE.search(result or "")
+    if not match:
+        return ""
+    if _SERVER_COMMAND_RE.search(command or ""):
+        return (f"\n{_HARNESS_PREFIX}This looks like a server or watcher, which runs until stopped, so a larger "
+                "timeout only waits longer. Start it with service_start, or use run_with_service to run a check "
+                "against it.")
+    ceiling = _budget_capped_timeout(MAX_TOOL_TIMEOUT_SECONDS)
+    if int(match.group(1)) < ceiling:
+        return (f"\n{_HARNESS_PREFIX}If this was a build, install or test still at work (not a server, and not "
+                f"waiting for input), run it again with a larger timeout in seconds, up to {ceiling}.")
+    return (f"\n{_HARNESS_PREFIX}{ceiling}s is the most one command may run here. Narrow the command, or split "
+            "it into shorter steps.")
+
+
 def _timeout_note(result: str) -> str:
     if not _TIMEOUT_RE.search(result or "") or not _count_blocker("timeout"):
         return ""
@@ -8298,7 +8397,12 @@ def _exec_browser_test(args: dict) -> str:
     try:
         steps = browser_test.parse_steps(args.get("steps"))
     except ValueError as exc:
-        return f"Error: {exc}"
+        # A step the model wrote wrongly (a limit, a missing field) is fixed by rewriting it. Returned as a plain
+        # "Error:", it was marked unrecoverable, and one such slip ended a play-test that had not started.
+        return efficiency.tool_error(
+            'invalid_input', str(exc),
+            'Rewrite the step named in the message so it follows the tool description and limits, then run the test again.',
+            recoverable=True)
     executable = _playwright_chromium_executable()
     if not executable:
         return ("browser test could not run: no Chromium for Playwright is installed here. "
@@ -14929,7 +15033,6 @@ _IGNORED_META_ARGS = frozenset(
 _PATH_ARG_ALIASES = ("filename", "file", "file_path", "filepath", "path")
 _TOLERATED_ARGS = {
     "spawn_subagent": {"type", "prompt", "instruction", "model"},
-    "execute_shell": {"timeout"},
     "present_plan": {"plan", "text", "steps"},
     "execute_plan": {"plan", "text", "steps"},
 }
@@ -15941,6 +16044,7 @@ def _budget_capped_timeout(timeout: int) -> int:
 
 def run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) -> str:
     _take_blocker_note()  # a refusal audited outside run_tool must not attach here
+    started = time.time()
     result = _run_tool(name, args, allow_plan, depth)
     if not isinstance(result, str) or result.startswith("ESCALATION_REQUEST"):
         return result
@@ -15950,7 +16054,32 @@ def run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) -> 
     runs_commands = (TOOL_SPECS.get(name) or {}).get("mode") in ("shell", "docker")
     cwd_note = (_take_cwd_note(sandboxed=not (TOOL_SPECS.get(name) or {}).get("host"))
                 if runs_commands else "")
-    return result + cwd_note + (_take_blocker_note() or (_timeout_note(result) if runs_commands else ""))
+    note = _take_blocker_note() or (_timeout_note(result) if runs_commands else "")
+    if not note and name == "execute_shell":
+        note = _shell_timeout_hint(result, str((args or {}).get("command") or ""))
+    if not note and name in _QUIET_FAILURE_COMMAND_ARG:
+        note = _quiet_failure_note(str((args or {}).get(_QUIET_FAILURE_COMMAND_ARG[name]) or ""), result, started)
+    return result + cwd_note + note
+
+
+# The argument that holds the command whose success may hide a failure, per tool.
+_QUIET_FAILURE_COMMAND_ARG = {"execute_shell": "command", "run_with_service": "check"}
+
+
+def _quiet_failure_note(command: str, result: str, started: float) -> str:
+    """One line when a command that succeeded hid a failure: a local request answered with an error page, or a file
+    its `>` redirect wrote is empty. "" otherwise, and "" whenever the check itself cannot run."""
+    try:
+        status = quiet_failures.http_error_page(command, result)
+        if status:
+            return quiet_failures.http_error_note(status)
+        folders = [folder for folder in dict.fromkeys((_choose_shell_cwd(), ARTIFACTS_ROOT)) if folder is not None]
+        # A second of slack: some file systems keep modification times to the second.
+        empty = quiet_failures.empty_outputs(command, result, folders, started - 1.0)
+        return quiet_failures.empty_output_note(empty) if empty else ""
+    except Exception as exc:  # noqa: BLE001 -- a note must never turn a finished command into an error
+        _log.debug("quiet-failure check skipped: %s", exc)
+        return ""
 
 
 def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) -> str:
@@ -15967,8 +16096,9 @@ def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) ->
         # without raising every command's default. Still capped below.
         requested = args["timeout"]
         args = {k: v for k, v in args.items() if k != "timeout"}  # caller's dict untouched
-        if str(requested).strip().isdigit():
-            _declared_timeout = int(str(requested).strip())
+        seconds = _timeout_seconds(requested)
+        if seconds is not None:
+            _declared_timeout = seconds
     timeout = _budget_capped_timeout(min(max(1, _declared_timeout), MAX_TOOL_TIMEOUT_SECONDS))
     if args.get("__parse_error__"):
         return _tool_arg_parse_error(name, str(args["__parse_error__"]))
@@ -17672,6 +17802,13 @@ def exec_tool(name: str, arguments: str, depth: int = 0) -> str:
     if not isinstance(args, dict):
         return efficiency.tool_error('invalid_arguments', 'Tool arguments must be an object, not a list or scalar.',
                                      'Send an object matching the tool schema.', recoverable=True)
+    # A value the model wrapped in JSON quotes (mode=' "overwrite"', a whole file as one quoted line) is unwrapped
+    # before anything reads it, so the write is not refused and the file does not end up as literal "\n" text.
+    try:
+        args, quoting_note = quoted_args.normalize(name, args)
+    except Exception:  # noqa: BLE001 -- a repair must never stop a call that would otherwise run
+        _log.debug("quoted-argument repair skipped", exc_info=True)
+        quoting_note = ""
     # Durable task runs record intent before a side effect and its result after it.
     # Import lazily so ordinary interactive turns keep the existing dependency graph.
     try:
@@ -17767,6 +17904,8 @@ def exec_tool(name: str, arguments: str, depth: int = 0) -> str:
 
     if flush_note:
         result = f"{result}\n{flush_note}"
+    if quoting_note and not result.startswith(("Error", "{", "ESCALATION_REQUEST")):
+        result = f"{result}\n{quoting_note}"
 
     _remember_escalation(name, args, result)
 
@@ -18319,6 +18458,10 @@ def collect_secret_values(config: dict, env_values: dict = None) -> list:
             candidate = env_values.get(value) or os.environ.get(value, "")
         else:
             candidate = value
+        # "*_tokens" entries are token budgets (browser_llm_min_tokens=4096), and a bare number is
+        # never a credential; registering one as a secret rewrites that number wherever it appears.
+        if ("tokens" in key.lower() or candidate.strip().replace(".", "", 1).isdigit()):
+            continue
         if (any(part in key.lower() for part in ("key", "token", "secret", "password"))
                 and len(candidate) >= 4
                 and candidate.lower() not in (
@@ -18347,14 +18490,31 @@ def _strip_special_tokens(text: str) -> str:
     return _SPECIAL_TOKEN_RE.sub("", text)
 
 
+# A long run of base64 characters is image or file data, not a secret. Replacing a short value inside it
+# corrupts the payload (the model server then rejects the whole request), so redaction skips these runs.
+_BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/=]{256,}")
+
+
 def _redact_secrets(text: str) -> str:
     if not text:
         return text
-    for v in sorted(set(_SECRET_VALUES) | set(collect_secret_values(APP_CONFIG)),
-                    key=len, reverse=True):
-        if v in text:
-            text = text.replace(v, "[redacted]")
-    return text
+    secrets = sorted(set(_SECRET_VALUES) | set(collect_secret_values(APP_CONFIG)), key=len, reverse=True)
+    if not any(v in text for v in secrets):
+        return text
+
+    def redact_plain(chunk: str) -> str:
+        for v in secrets:
+            if v in chunk:
+                chunk = chunk.replace(v, "[redacted]")
+        return chunk
+
+    out, last = [], 0
+    for m in _BASE64_RUN_RE.finditer(text):
+        out.append(redact_plain(text[last:m.start()]))
+        out.append(m.group(0))
+        last = m.end()
+    out.append(redact_plain(text[last:]))
+    return "".join(out)
 
 
 # Below this length a "secret" is too generic to match on without constant
@@ -19087,6 +19247,14 @@ def _model_failure_reason(error, provider_name: str = "", model_name: str = "") 
     return " ".join(part for part in parts if part)
 
 
+def _is_retryable_model_error(error, provider_name: str = "", model_name: str = "") -> bool:
+    """True when the failed call is one that trying again can fix (a 5xx, a timeout, a rate limit)."""
+    try:
+        return bool(explain_model_error(error, provider_name, model_name).retryable)
+    except Exception:  # noqa: BLE001 -- classifying must never mask the failure
+        return False
+
+
 def _fallback_answer(last_tool_output: str, error, provider_name: str = "",
                      model_name: str = "") -> str:
     """The answer to show when the model call fails after a tool has run.
@@ -19117,6 +19285,10 @@ def _fallback_answer(last_tool_output: str, error, provider_name: str = "",
         pass
     if len(body) > _FALLBACK_EXCERPT_CHARS:
         body = body[:_FALLBACK_EXCERPT_CHARS].rstrip() + "\n[…truncated]"
+    if _is_retryable_model_error(error, provider_name, model_name):
+        # Work had started (a tool ran) and the failure is usually temporary. The conversation is kept,
+        # so a plain "continue" picks the task up where it stopped instead of starting over.
+        reason = f"{reason} The work so far is kept: send \"continue\" to carry on from here."
     return (f"{reason}\n\nBelow is the raw, unsummarised material the last tool "
             f"returned. It has not been read or condensed by the model:\n\n{body}")
 
@@ -21850,6 +22022,32 @@ def estimate_prompt_tokens(messages, system_prompt: str = "", provider_name: str
     return _estimate_tokens(chars)
 
 
+# The estimate that decides when to compact and how many tokens a reply may use was chars / CHARS_PER_TOKEN alone. Code and
+# JSON run closer to 3 characters a token, so on a 64K window it read about 20% low: compaction fired near 92% of the
+# window instead of 75%, and a reply sized to the room the estimate saw was cut off by the window (prompt + reply =
+# exactly the window). The server's own count for the last request is already recorded (PROMPT_CALIBRATION, for the
+# context meter); this uses it for those two decisions as well. It can only raise the estimate, never lower it, and
+# without a reported count nothing changes. calibrate_context_estimate=0 turns it off.
+CALIBRATE_CONTEXT_ESTIMATE = str(APP_CONFIG.get("calibrate_context_estimate", "1")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _request_context_tokens(messages, system_prompt: str, tools_def, provider_name: str = "", model_name: str = "") -> int:
+    """Tokens the next request is expected to take: the character estimate with any tool schemas that are sent, raised to
+    the server-calibrated count when the last request of this conversation reported one."""
+    plain = _estimate_tokens(_estimate_context_chars(messages, system_prompt or "")
+                             + _sent_tool_schema_chars(tools_def, provider_name))
+    if not CALIBRATE_CONTEXT_ESTIMATE:
+        return plain
+    cal = PROMPT_CALIBRATION
+    provider = provider_name or ACTIVE_PROVIDER or DEFAULT_PROVIDER or ""
+    model = model_name or MODEL_NAME or ""
+    if not (cal.get("tokens") and cal.get("chars") and cal.get("messages_id") == id(messages)
+            and cal.get("model") == model and cal.get("provider") == provider):
+        return plain
+    # The server's count already includes any tool schemas that were sent, so none are added to it.
+    return max(plain, estimate_prompt_tokens(messages, system_prompt or "", provider, model))
+
+
 _SUMMARY_PREFIX = "Conversation summary:\n"
 _SUMMARY_SEPARATOR = "\n\n---\n"
 _HARNESS_RECORD_HEADING = "## Harness record (kept exactly; not written by the model)"
@@ -21883,11 +22081,14 @@ def _split_prior_summary(older: list) -> tuple:
     return sections, dropped, others
 
 
-def _harness_record() -> str:
+def _harness_record(run_trajectory=None) -> str:
     """Facts the harness itself recorded, appended to a summary word for word.
 
     A model-written summary can blur which files exist and what was verified;
-    these two things are known exactly, so they are not left to the summarizer.
+    these are known exactly, so they are not left to the summarizer. With the
+    run's trajectory it also keeps which check is failing and how, which fixes
+    already missed, and the last check that passed: the details a summary most
+    often drops and a long run most needs afterwards.
     """
     lines = []
     files = list(dict.fromkeys(_TURN_FILES_TOUCHED))[-30:]
@@ -21896,6 +22097,11 @@ def _harness_record() -> str:
     ledger = verdict_ledger_summary()
     if ledger:
         lines.append(ledger)
+    if run_trajectory is not None:
+        try:
+            lines.extend(run_trajectory.compaction_facts())
+        except Exception as exc:  # noqa: BLE001 -- a missing fact must never stop a compaction
+            _log.debug("compaction facts skipped: %s", exc)
     return ("\n\n" + _HARNESS_RECORD_HEADING + "\n" + "\n".join(lines)) if lines else ""
 
 
@@ -22015,9 +22221,10 @@ def _constraints_block(lines: list) -> str:
             + "\n".join(note + kept))
 
 
-def _build_summary_message(sections: list, dropped: int, constraints: list | None = None) -> str:
+def _build_summary_message(sections: list, dropped: int, constraints: list | None = None,
+                           run_trajectory=None) -> str:
     """The summary system message, shrunk oldest-section-first if it is too long."""
-    record = _constraints_block(constraints or []) + _harness_record()
+    record = _constraints_block(constraints or []) + _harness_record(run_trajectory)
 
     def render() -> str:
         note = f"[{dropped} earlier summary section(s) dropped to fit]\n" if dropped else ""
@@ -22031,7 +22238,7 @@ def _build_summary_message(sections: list, dropped: int, constraints: list | Non
 
 def compact_messages(messages: list[dict], keep: int = COMPACTION_KEEP_MESSAGES,
                      *, completion_client=None, provider_name: str = "",
-                     model_name: str = "", budget=None) -> bool:
+                     model_name: str = "", budget=None, run_trajectory=None) -> bool:
     """Summarize everything but the last `keep` messages and replace the
     older block in place with a single system summary. Mutates `messages`
     in place (S.messages[:] = ...) rather than rebinding, because callers
@@ -22126,7 +22333,7 @@ def compact_messages(messages: list[dict], keep: int = COMPACTION_KEEP_MESSAGES,
         return False
     messages[:] = [{"role": "system",
                     "content": _build_summary_message([*prior_sections, summary], prior_dropped,
-                                                      constraint_lines)},
+                                                      constraint_lines, run_trajectory)},
                    *pinned, *recent]
     return True
 
@@ -22137,6 +22344,33 @@ def _looks_like_tool_call(text: str) -> bool:
 
 
 _DROPPED_TOOL_OUTPUT = "[older tool output removed to fit the model's context window]"
+
+
+def _compaction_failure_text(exc) -> str:
+    """A short, plain reason for a failed summary call, for the user's notice."""
+    try:
+        from agent8088.errors import short_message
+        text = short_message(exc)
+    except Exception:  # noqa: BLE001
+        text = str(exc)
+    text = " ".join(str(text or type(exc).__name__).split())
+    return text if len(text) <= 100 else text[:97] + "..."
+
+
+def _compaction_notice(compacted: bool, failure: str, trimmed: int, before: int, after: int, window: int,
+                       retry_turns: int) -> str:
+    """The one line the user sees when the conversation was compacted, or compaction failed.
+
+    Auto-compaction used to happen, or fail, silently: only the log said so, and a long run on a slow server could
+    keep failing to summarise with nothing on screen."""
+    sizes = f"{before:,} → {after:,} tokens" + (f" of {window:,}" if window else "")
+    if compacted:
+        return f"Context compacted: older messages summarized ({sizes})."
+    why = failure or "the summary failed"
+    if trimmed:
+        return (f"Context compaction failed ({why}); trimmed {trimmed} old tool output"
+                f"{'s' if trimmed != 1 else ''} instead ({sizes}). The summary is tried again in {retry_turns} turns.")
+    return f"Context compaction failed ({why}); it is tried again in {retry_turns} turns ({sizes})."
 
 
 def _drop_old_tool_output(messages: list[dict], keep: int = 2, head_chars: int = 300) -> int:
@@ -22161,7 +22395,7 @@ def _drop_old_tool_output(messages: list[dict], keep: int = 2, head_chars: int =
 
 
 def _retry_after_context_overflow(messages, error, *, call, spin, trace, turn, budget,
-                                  loop_client, loop_provider, loop_model, max_tokens):
+                                  loop_client, loop_provider, loop_model, max_tokens, run_trajectory=None):
     """Shrink the history after a context-overflow rejection and retry once.
 
     Returns (response, None) on success, or (None, error) with the error to
@@ -22172,7 +22406,8 @@ def _retry_after_context_overflow(messages, error, *, call, spin, trace, turn, b
     try:
         shrunk = compact_messages(messages, completion_client=loop_client,
                                   provider_name=loop_provider or "",
-                                  model_name=loop_model or "", budget=budget)
+                                  model_name=loop_model or "", budget=budget,
+                                  run_trajectory=run_trajectory)
     except (AgentInterrupted, TurnBudgetExceeded):
         raise
     except Exception as exc:  # noqa: BLE001 -- the summary call may overflow too
@@ -23057,6 +23292,17 @@ def _missing_required_files(trajectory, reply: str, request: str) -> list:
     return completion_checks.annotate_missing(missing, [PROJECT_ROOT, Path.cwd()], mirrors) if mirrors else missing
 
 
+def _missing_output_kinds(trajectory, request: str) -> list:
+    """File kinds the request names as deliverables ("one HTML file") with no matching file from this run."""
+    try:
+        return completion_checks.missing_output_kinds(
+            request, trajectory.written_paths(), [PROJECT_ROOT, ARTIFACTS_ROOT],   # the roots the start inventory covers
+            start_files=trajectory.start_files, landed=trajectory.data.get("redirected_writes") or [])
+    except Exception as exc:  # noqa: BLE001 -- a check that cannot run must never stop a reply from being taken
+        _log.warning("deliverable-kind check failed to run: %s", exc)
+        return []
+
+
 def _record_unmet_checks(budget, trajectory, *, reply: str, request: str, depth: int) -> list:
     """Name what a reply accepted WITHOUT the completion checks leaves undone.
 
@@ -23092,6 +23338,9 @@ def _record_unmet_checks(budget, trajectory, *, reply: str, request: str, depth:
         missing = _missing_required_files(trajectory, reply, request)
         if missing:
             reasons.append("missing or empty files: " + ", ".join(missing[:6]))
+        absent_kinds = _missing_output_kinds(trajectory, request)
+        if absent_kinds:
+            reasons.append("no file written for: " + ", ".join(k.upper() + " file" for k in absent_kinds))
         # Only strings that carry a digit or a known key prefix end the run unverified. One that only looks like a key
         # (words, no digit) is what the in-run check asks about once and then takes as the model's answer; it was
         # never a reason for the headline there, and is not one here, where that question is skipped.
@@ -24150,6 +24399,8 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
     parse_error_retries = 0   # times a call's arguments were unparseable JSON
     empty_retries = 0    # times the model returned no answer (reasoning-only turn)
     not_started_asks = 0  # times a reply before any tool call was sent back to start the work
+    missing_kind_asks = 0  # times a would-be final reply was sent back because a named kind of file does not exist
+    empty_rescues = 0    # times an empty reply was sent back because a named file is missing or empty
     length_retries = 0   # consecutive token-limited calls; incomplete, never executed
     last_call_tokens = 0  # completion tokens of the last call that finished normally
     recent_call_tokens = []  # the last few, for the adaptive first-call cap
@@ -24397,9 +24648,9 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
         # request (native tool calling), so the real prompt can't pass the
         # overflow line before compaction fires. Text tools are already in
         # the system prompt.
-        context_tokens_estimate = _estimate_tokens(
-            _estimate_context_chars(messages, round_system_prompt or "")
-            + _sent_tool_schema_chars(round_tools_def, loop_provider))
+        context_tokens_estimate = _request_context_tokens(
+            messages, round_system_prompt or "", round_tools_def,
+            loop_provider or ACTIVE_PROVIDER or DEFAULT_PROVIDER, loop_model or MODEL_NAME)
         if (COMPACTION_THRESHOLD_PCT > 0 and turn_context_window
                 and len(messages) >= COMPACTION_KEEP_MESSAGES + 2
                 and turn >= compaction_retry_turn
@@ -24417,31 +24668,48 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
             # server), and retrying it every turn burns the run's clock for
             # nothing when the very next turn would have failed the same way.
             compacted = False
+            failure = ""
             try:
                 compacted = compact_messages(
                     messages, completion_client=loop_client,
                     provider_name=loop_provider or "",
-                    model_name=loop_model or "", budget=budget)
+                    model_name=loop_model or "", budget=budget, run_trajectory=trajectory)
                 if compacted:
                     _log.info("auto-compacted conversation at turn %d (%d%% threshold)",
                               turn, COMPACTION_THRESHOLD_PCT)
                 else:
+                    failure = "the summary came back empty"
                     _log.warning("auto-compaction failed at turn %d: empty summary", turn)
             except Exception as exc:
+                failure = _compaction_failure_text(exc)
                 _log.warning("auto-compaction failed at turn %d: %s", turn, exc)
             # A failed summary is not retried on the very next turn: each try
             # re-reads the whole older conversation, which on a slow server
             # costs minutes, and the same input would most likely fail again.
+            # Until then the context still has to shrink: old tool output, the bulk of a long run, is cut to its
+            # head without a model call, so the next requests fit instead of growing toward the window.
+            trimmed = 0
             if not compacted:
                 compaction_retry_turn = turn + COMPACTION_RETRY_TURNS
+                try:
+                    trimmed = _drop_old_tool_output(messages, keep=COMPACTION_KEEP_MESSAGES)
+                except Exception:  # noqa: BLE001 -- the fallback must never break the turn
+                    _log.debug("tool-output trim after a failed compaction skipped", exc_info=True)
             elif COMPACTION_COOLDOWN_TURNS:
                 compaction_cooldown_turn = turn + COMPACTION_COOLDOWN_TURNS
+            tokens_after = _estimate_tokens(
+                _estimate_context_chars(messages, round_system_prompt or "")
+                + _sent_tool_schema_chars(round_tools_def, loop_provider))
+            notice = _compaction_notice(compacted, failure, trimmed, context_tokens_estimate, tokens_after,
+                                        turn_context_window, COMPACTION_RETRY_TURNS)
+            if on_result and notice:
+                on_result("error", notice)
             if trace is not None:
                 trace.append({"turn": turn, "type": "compaction", "ok": compacted,
                               "tokens_before": context_tokens_estimate,
-                              "tokens_after": _estimate_tokens(
-                                  _estimate_context_chars(messages, round_system_prompt or "")
-                                  + _sent_tool_schema_chars(round_tools_def, loop_provider))})
+                              "tokens_after": tokens_after,
+                              **({"failure": failure} if failure else {}),
+                              **({"trimmed_tool_outputs": trimmed} if trimmed else {})})
         if trajectory is not None and TASK_STATE_DELIVERY == "history":
             # After any compaction above, so a summary that dropped the earlier notes is followed by a fresh full one.
             if state_notes.deliver(messages, trajectory) and trace is not None:
@@ -24459,6 +24727,16 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                                 profile_set=True, config_set=_INITIAL_CAP_SET)
             _warn_cap_below_profile(str(loop_model or MODEL_NAME), cap_now, cap_source, output_profile)
             cap_line = f"{profile_line}; cap in force {cap_now} ({cap_source})"
+        # The cap an ordinary reply really gets, profile or not: a low one is shown to the user once and stated to
+        # the model in this round's system prompt, so it writes in parts instead of being cut off again and again.
+        ordinary_cap, ordinary_source = _cap_in_force(initial_cap, turn_completion_limit,
+                                                      profile_set=output_profile is not None,
+                                                      config_set=_INITIAL_CAP_SET)
+        _report_output_limit(ordinary_cap, ordinary_source, loop_provider or ACTIVE_PROVIDER or DEFAULT_PROVIDER or "",
+                             str(loop_model or MODEL_NAME))
+        budget_line = _output_budget_prompt(ordinary_cap)
+        if budget_line and isinstance(round_system_prompt, str):
+            round_system_prompt += budget_line
         if output_profile is not None and trace is not None and profile_traced != cap_line:
             profile_traced = cap_line
             detected = _OUTPUT_PROFILE_SEEN.get(str(loop_model or MODEL_NAME), (None, ""))[0]
@@ -24516,9 +24794,9 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
         # turn. Asking for the full completion limit on a long history -- or
         # doubling it on a length retry -- produced exactly that request.
         if turn_context_window:
-            prompt_tokens_estimate = _estimate_tokens(
-                _estimate_context_chars(messages, round_system_prompt or "")
-                + _sent_tool_schema_chars(round_tools_def, loop_provider))
+            prompt_tokens_estimate = _request_context_tokens(
+                messages, round_system_prompt or "", round_tools_def,
+                loop_provider or ACTIVE_PROVIDER or DEFAULT_PROVIDER, loop_model or MODEL_NAME)
             headroom = turn_context_window - prompt_tokens_estimate - CONTEXT_SAFETY_TOKENS
             turn_max_tokens = max(MIN_TURN_COMPLETION_TOKENS, min(turn_max_tokens, headroom))
         loop_watch = None
@@ -24553,7 +24831,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                 response, e = _retry_after_context_overflow(
                     messages, e, spin=spin, trace=trace, turn=turn, budget=budget,
                     loop_client=loop_client, loop_provider=loop_provider,
-                    loop_model=loop_model, max_tokens=turn_max_tokens,
+                    loop_model=loop_model, max_tokens=turn_max_tokens, run_trajectory=trajectory,
                     call=lambda tokens: _create_completion_with_fallback(
                         messages, round_tools_def, temperature=temperature,
                         system_prompt=round_system_prompt, on_token=on_token,
@@ -24865,7 +25143,8 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                 try:
                     compact_messages(messages, completion_client=loop_client,
                                      provider_name=loop_provider or "",
-                                     model_name=loop_model or "", budget=budget)
+                                     model_name=loop_model or "", budget=budget,
+                                     run_trajectory=trajectory)
                 except Exception as exc:
                     _log.warning("compaction after repeated cut-offs failed: %s", exc)
                 last = str(_last_tool_output or "")[:500]
@@ -25048,6 +25327,29 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                   "asks": not_started_asks, "lost_tokens": lost_tokens})
                 continue
 
+            # A reply that would end the run while the request names a kind of file ("one HTML file") that has not
+            # been written. This once let a run end after 29 minutes with only a preview page. Sent back at most
+            # MISSING_KIND_ASKS times, so a file that truly cannot be made still ends in an honest answer.
+            if (trajectory is not None and depth == 0 and seen_signatures and not forcing and not unknown
+                    and round_allowed_tools and missing_kind_asks < MISSING_KIND_ASKS and not answer_asked
+                    and PERMISSION_MODE != "plan-only" and completion_checks.asks_for_work(request_text)):
+                absent = _missing_output_kinds(trajectory, request_text)
+                if absent:
+                    missing_kind_asks += 1
+                    if not answer:
+                        thinking_off_retry = True
+                    if on_result:
+                        on_result("error", f"No {', '.join(absent)} file written yet — asking the model to write it.")
+                    written_now = [Path(p).name for p in trajectory.written_paths()][-6:]
+                    messages.append(_harness_turn(completion_checks.MISSING_KIND_ASK.format(
+                        kinds=completion_checks.describe_kinds(absent),
+                        written=", ".join(written_now) or "none",
+                        that="it" if len(absent) == 1 else "them")))
+                    if trace is not None:
+                        trace.append({"turn": turn, "type": "missing_deliverable_kind", "kinds": absent,
+                                      "asks": missing_kind_asks, "empty": not answer})
+                    continue
+
             # Reasoning-only / empty turn: nudge once for a plain answer rather than
             work_pending = (trajectory is not None and completion_budget.enabled
                             and trajectory.has_open_items())
@@ -25060,6 +25362,23 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                         trajectory.progress_mark(), "the model returned an empty reply")
                 else:
                     retry_empty = empty_retries < 1
+            # The deliverable the request names is still missing or empty. The reminder then names the file. When the
+            # retries above are spent or refused, ending here would hand back nothing, so ask again, a bounded number
+            # of times and outside the completion budget.
+            empty_rescue_files: list = []
+            if (not answer and not forcing and not unknown and trajectory is not None
+                    and depth == 0 and seen_signatures and round_allowed_tools
+                    and not answer_asked and PERMISSION_MODE != "plan-only"
+                    and (retry_empty or empty_rescues < EMPTY_RESCUES)
+                    and completion_checks.asks_for_work(request_text)):
+                try:
+                    empty_rescue_files = (_missing_required_files(trajectory, "", request_text)
+                                          + [k.upper() + " file" for k in _missing_output_kinds(trajectory, request_text)])
+                except Exception as exc:  # noqa: BLE001 -- a check that cannot run must never stop a reply from being taken
+                    _log.warning("empty-reply file check failed to run: %s", exc)
+                if empty_rescue_files and not retry_empty:
+                    empty_rescues += 1
+                    retry_empty = True
             if retry_empty:
                 empty_retries += 1
                 # The call finished with nothing to act on, usually because the
@@ -25068,7 +25387,10 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                 thinking_off_retry = True
                 if on_result:
                     on_result("error", "No answer produced — asking the model to respond.")
-                if work_pending or (not seen_signatures and round_allowed_tools
+                if empty_rescue_files:
+                    messages.append(_harness_turn(completion_checks.empty_with_missing_ask(empty_rescue_files, empty_retries)
+                                                  + (completion_checks.lost_reply_note(lost_tokens) if lost_tokens else "")))
+                elif work_pending or (not seen_signatures and round_allowed_tools
                                     and completion_checks.asks_for_work(request_text)):
                     # Mid-task an empty reply is a stall, not a finish: ask to carry on. So is one before any tool has
                     # run on a request for work: "do not call any tools" there ends the run with nothing done.

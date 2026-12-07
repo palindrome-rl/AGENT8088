@@ -81,6 +81,14 @@ python bench/report.py bench-runs/results.jsonl --json baseline.json
 python bench/report.py new-runs/results.jsonl --baseline baseline.json
 ```
 
+The report also shows tokens and minutes per run, so sets of different sizes
+compare, and the rounds: round k is each task's k-th run, and the spread is how
+far the mean score moved between complete rounds. With a baseline it compares
+each task's mean score then and now, matching tasks by name. Run each task at
+least 3 times before calling a change better or worse: with fewer, the report
+warns that a few points may be run-to-run noise, and a mean change within the
+spread is reported as not a measured difference.
+
 ## Tier 0: saved runs, replayed on every PR
 
 A live run takes minutes to hours and a GPU. Most verdict changes do not need one. `tests/verdict_corpus/` holds
@@ -212,6 +220,21 @@ visual run that only describes its work as done is caught.
 verified, could not verify, not verified) from the whole answer, not only its first 600 characters, since the line
 leads the end-of-run notes. COULD NOT VERIFY counts with not verified and points the likely cause at the
 environment.
+
+## Auditing the harness notes
+
+`note_audit.py` reads saved runs and lists every kind of `[agent8088]` note the
+model saw: how often, in how many runs, how many characters it added, and what
+the model did on its next turn (called something different, repeated the call
+it had just made, or made no further call). It changes nothing.
+
+```bash
+python bench/note_audit.py bench-runs/ --min-count 3 --json notes.json
+```
+
+A note that almost never changes the next action is a candidate to merge or
+drop. The pass column is the grader pass rate of the runs the note appeared in,
+which is correlation only: some notes appear because a run is already failing.
 
 ## Tasks
 
