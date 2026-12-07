@@ -332,6 +332,8 @@ def test_failed_check_gets_a_failure_nudge_and_an_incomplete_result(engine, monk
         return "tests still fail" if _wrap_up_asked(messages) else _keeps_checking(i, messages)
 
     monkeypatch.setattr(engine, "DISPOSABLE_CONTAINER", True)
+    # With every quiet round counted (the open-work gate has its own tests), a failing check gets the failure nudge.
+    monkeypatch.setattr(engine, "POST_CHECK_GATE_OPEN_WORK", False)
     answer, _calls, kinds = _run(engine, monkeypatch, script)
     assert "post_check_backstop" in kinds
     assert not any(engine.POST_CHECK_CAP_NUDGE in m for m in seen)
