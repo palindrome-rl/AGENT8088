@@ -692,6 +692,15 @@ MAX_POST_CHECK_ROUNDS = max(0, _config_int("max_post_check_rounds", 5))
 POST_CHECK_NEW_EVIDENCE = str(APP_CONFIG.get("post_check_new_evidence", "1")).strip().lower() in (
     "1", "true", "yes", "on")
 POST_CHECK_CEILING = max(MAX_POST_CHECK_ROUNDS + 2, _config_int("post_check_ceiling_turns", 15))
+# The cap above is a wrap-up for work that is finished, not a loop detector (the stall watch is that: it needs repeated
+# or failing calls). While a part of the request is not addressed, or a check is failing, quiet rounds are the model
+# still working -- reading state to debug, checking one step of a staged build -- and are not counted. Instead the run
+# gets POST_CHECK_OPEN_CEILING rounds in a row with no write and no part finished before it is told what is still open
+# and asked to continue or answer. 0 for the ceiling = never stop open work this way. "post_check_gate_open_work": 0
+# restores the old behaviour, where every quiet round counts.
+POST_CHECK_GATE_OPEN_WORK = str(APP_CONFIG.get("post_check_gate_open_work", "1")).strip().lower() in (
+    "1", "true", "yes", "on")
+POST_CHECK_OPEN_CEILING = max(0, _config_int("post_check_open_ceiling_turns", 60))
 # Whole-file rewrites of one path in a run: a corrective note from REWRITE_NUDGE_AFTER,
 # a refusal past MAX_FILE_REWRITES (0 disables). Edits and append chunks never count.
 MAX_FILE_REWRITES = max(0, _config_int("max_file_rewrites", 10))
@@ -22741,6 +22750,20 @@ POST_CHECK_FAILED_NUDGE = (
     "If you cannot, give your final answer stating plainly that the check fails and "
     "what remains broken. Do not claim the work is complete or verified."
 )
+def _post_check_open_nudge(rounds: int, parts: list, failing: bool) -> str:
+    """Sent when work has stayed open through a very long stretch with no write and no part finished. Says what is
+    open, as fact: it is not a statement that the checks are complete, and it names no turn budget."""
+    shown = "".join(f"\n- {str(p)[:120]}" for p in parts[:6])
+    more = f"\n- and {len(parts) - 6} more" if len(parts) > 6 else ""
+    open_lines = (f"These parts of the request are still not addressed:{shown}{more}" if parts
+                  else "The latest check is still failing.")
+    if parts and failing:
+        open_lines += "\nThe latest check is also still failing."
+    return (f"{rounds} rounds in a row changed no file and finished no part of the request. {open_lines}\n"
+            "Do the next open part now with a call that changes something. If you cannot make progress, give your "
+            "final answer and say plainly what is not done. Do not say a budget ran out.")
+
+
 CHECKS_FAILED_NOTE = ("Incomplete: the latest automated check failed and was not "
                       "fixed. Treat the result as unfinished.")
 # A reply that ends the work while the latest automated check (tests, an audit) is still
@@ -24427,6 +24450,8 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
     post_check_rounds = None  # tool rounds since the last finishing nudge; None = none sent
     post_check_told = False   # POST_CHECK_CAP_NUDGE sent; the next text reply is final
     post_check_held = 0       # quiet turns that brought new evidence and were not counted against the allowance
+    post_check_open_quiet = 0  # rounds in a row with no write and no part finished while the work is still open
+    post_check_open_marks = None  # (parts finished) when that count last moved
     rewrite_counts: dict = {}  # path -> whole-file overwrites this run
     discovery_streak = 0  # describe_capabilities/describe_tool calls in a row with no working tool between them
     edit_check = _new_edit_check_reminder()
@@ -26169,11 +26194,34 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
 
         # Nothing new ran this round (model is looping): nudge once, then give up.
         if executed and post_check_rounds is not None and MAX_POST_CHECK_ROUNDS:
+            open_parts = trajectory.open_subgoals() if trajectory is not None else []
+            work_open = bool(POST_CHECK_GATE_OPEN_WORK and trajectory is not None
+                             and (open_parts or trajectory.check_failing()))
+            finished_parts = (len(trajectory.subgoals()) - len(open_parts)) if trajectory is not None else 0
+            if finished_parts != post_check_open_marks:
+                # A part of the request was finished: the long open-work count starts over.
+                post_check_open_quiet, post_check_open_marks = 0, finished_parts
             if round_changed:
                 # A check found something and the model fixed it: real work,
                 # never cut off. The count starts over.
                 post_check_rounds, post_check_told = 0, False
                 post_check_held = 0
+                post_check_open_quiet = 0
+            elif work_open and not post_check_told:
+                # The task is not finished (a part is not addressed or a check is failing), so a round with no write is
+                # the model still working, not idling. Not counted; only a very long stretch of nothing is.
+                post_check_open_quiet += 1
+                if trace is not None and (post_check_open_quiet == 1 or post_check_open_quiet % 10 == 0):
+                    trace.append({"turn": turn, "type": "post_check_open", "quiet": post_check_open_quiet,
+                                  "parts_open": len(open_parts), "check_failing": trajectory.check_failing()})
+                if POST_CHECK_OPEN_CEILING and post_check_open_quiet >= POST_CHECK_OPEN_CEILING:
+                    post_check_told = True
+                    post_check_rounds = MAX_POST_CHECK_ROUNDS
+                    messages.append(_harness_turn(_post_check_open_nudge(
+                        post_check_open_quiet, open_parts, trajectory.check_failing())))
+                    if trace is not None:
+                        trace.append({"turn": turn, "type": "post_check_cap", "rounds": post_check_rounds,
+                                      "open": True, "parts_open": len(open_parts)})
             elif (POST_CHECK_NEW_EVIDENCE and round_new_evidence and not post_check_told
                   and post_check_held < POST_CHECK_CEILING - (MAX_POST_CHECK_ROUNDS + 2)):
                 # Looking at something new is how a check is done, not looping: held, not counted.

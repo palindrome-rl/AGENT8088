@@ -77,6 +77,9 @@ def test_the_hard_backstop_uses_the_same_completion_policy(engine, monkeypatch, 
     from tests.test_unmet_after_cap import _run, _calc
     monkeypatch.setattr(engine, 'DISPOSABLE_CONTAINER', True)
     monkeypatch.setattr(engine, 'MAX_POST_CHECK_ROUNDS', 2)
+    # This is about the backstop's completion policy with every quiet round counted; the open-work gate, which holds the
+    # cap off while a check is failing, has its own tests (test_post_check_open_work.py).
+    monkeypatch.setattr(engine, 'POST_CHECK_GATE_OPEN_WORK', False)
     monkeypatch.setattr(TrajectoryState, 'assurance', lambda self: level)
     monkeypatch.setattr(TrajectoryState, 'check_failing', lambda self: failing)
 
