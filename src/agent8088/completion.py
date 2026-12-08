@@ -247,6 +247,54 @@ def only_announces_next_step(reply: str) -> bool:
     return bool(_NEXT_STEP_START.match(text))
 
 
+# --- 1a'. The same, in the middle of a run ----------------------------------------------
+#
+# After the first tool call the model may still answer with a promise instead of a call: "Now creating the files.", "Workspace
+# confirmed. Now let me fetch the data." The start-of-run check above does not match these (it needs "let me" / "I'll" at the
+# very start), and the completion checks that did catch them spend the shared budget, so five such replies in a row ended a run with
+# index.html never written. This detector is wider but only says yes when the LAST sentence is an announcement, the reply is short,
+# has no code, no question, and no claim that anything is finished, failed or blocked.
+_SENTENCE_BREAK = re.compile(r"(?<=[.!:;])\s+|\n+")
+_INTENT_SENTENCE = re.compile(
+    r"^\W*(?:(?:ok(?:ay)?|sure|alright|great|good|so|and|now|next|then|first|finally|okay)\W+)*"
+    r"(?:let\s+me|let['’]s|i['’]ll|i\s+will|i\s+am\s+going\s+to|i['’]m\s+going\s+to|i\s+need\s+to|i\s+should|i\s+must|i\s+can\s+now|"
+    r"i['’]m\s+(?:now\s+)?\w+ing|i\s+am\s+(?:now\s+)?\w+ing|time\s+to|proceeding|moving\s+on|going\s+to|"
+    r"(?:creating|writing|building|fetching|starting|generating|saving|adding|downloading|installing|running|checking|"
+    r"drawing|implementing|setting\s+up|putting|assembling|making|loading|reading|inspecting|testing)\b)", re.IGNORECASE)
+_CLAIM_OR_STOP = re.compile(
+    r"\b(?:done|complete[d]?|finished|all\s+set|summary|here\s+is|here['’]s|you\s+can\s+(?:now\s+)?(?:open|play|run|find|see)|"
+    r"unable|cannot|can['’]t|could\s+not|couldn['’]t|blocked|not\s+possible|impossible|failed|error|"
+    r"has\s+been|have\s+been|was\s+(?:created|written|saved|built)|were\s+(?:created|written|saved|built)|"
+    r"i\s+(?:created|wrote|built|saved|made|finished|completed))\b", re.IGNORECASE)
+ANNOUNCE_MAX_CHARS = 400
+
+
+def announces_action(reply: str) -> bool:
+    """A short reply whose last sentence only says what the model will do next, with nothing finished, failed or asked in it."""
+    text = (reply or "").strip()
+    if not text or len(text) > ANNOUNCE_MAX_CHARS or "```" in text or "<tool_call" in text:
+        return False
+    if "?" in text or _CLAIM_OR_STOP.search(text):
+        return False
+    parts = [p.strip() for p in _SENTENCE_BREAK.split(text) if p and p.strip(" \t.!:;-*#>")]
+    if not parts:
+        return False
+    return bool(_INTENT_SENTENCE.match(parts[-1]))
+
+
+def announce_only_ask(items: list, row: int, tool: str = "write_file") -> str:
+    """The reminder for a reply that only announced the next step while work is still open.
+
+    `row` counts these replies in a row with no tool run between them. The first names the open items and the tool; from the
+    third the model is also given a way out (say what stops it and finish) so a model that cannot do the step is not nagged."""
+    shown = "; ".join(_short_item(i, 80) for i in list(items)[:3]) or "the work the request asks for"
+    text = (f"Your last reply only said what you will do, so nothing changed. Still open: {shown}. "
+            f"Call {tool} now, with the real content, not a plan. A reply that only says what you will do does not do it.")
+    if row >= 3:
+        text += " If you cannot do this, say in one sentence exactly what is stopping you, and give your final answer."
+    return text
+
+
 _WORK_VERB = re.compile(
     r"\b(?:build|create|make|implement|develop|write|generate|design|code|produce|set\s+up|fix|repair|patch|"
     r"add|update|change|edit|refactor|rename|remove|delete|install|run|start|serve|deploy|test|debug|convert|"
