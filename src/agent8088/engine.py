@@ -718,6 +718,11 @@ MAX_COMPLETION_CONTINUATIONS = max(0, _config_int(
 # Times a request that asks for work may be sent back to start it when no tool has run yet and the reply is
 # empty or only says what comes next. Outside the completion budget: nothing has been done to check.
 NOT_STARTED_ASKS = max(0, _config_int("max_not_started_asks", 2))
+# Later in a run, a reply that only announces the next step ("Now creating the files.") while the request still has open work is sent
+# back to do it, outside the completion budget. Bounded: at most ANNOUNCE_ASKS_ROW in a row with no tool run in between, and
+# ANNOUNCE_ASKS_TOTAL in the request. 0 turns it off.
+ANNOUNCE_ASKS_ROW = max(0, _config_int("max_announce_asks_in_a_row", 4))
+ANNOUNCE_ASKS_TOTAL = max(0, _config_int("max_announce_asks", 12))
 # Times a reply that would end the run may be sent back because the request names a kind of file as a deliverable
 # ("one HTML file", "the SVG as its own file") and no such file exists yet. Bounded, and outside the completion budget.
 MISSING_KIND_ASKS = max(0, _config_int("max_missing_deliverable_asks", 2))
@@ -979,6 +984,10 @@ LIMIT_SPECS = {
     "max_writes_per_turn":       ("MAX_WRITES_PER_TURN", int, "Files written per request"),
     "max_completion_continuations": ("MAX_COMPLETION_CONTINUATIONS", int,
                                      "Completion follow-ups per request (0 = off)"),
+    "max_announce_asks":         ("ANNOUNCE_ASKS_TOTAL", int,
+                                  "Replies that only announce the next step, sent back per request (0 = off)"),
+    "max_announce_asks_in_a_row": ("ANNOUNCE_ASKS_ROW", int,
+                                   "Announce-only replies sent back in a row with no tool run (0 = off)"),
     "max_write_bytes":           ("MAX_WRITE_BYTES", int, "Bytes per single write"),
     "max_subagent_answer_chars": ("MAX_SUBAGENT_ANSWER_CHARS", int, "Sub-agent answer cap"),
     "subagent_max_depth":        ("SUBAGENT_MAX_DEPTH", int, "Nested sub-agent depth"),
@@ -24422,6 +24431,8 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
     parse_error_retries = 0   # times a call's arguments were unparseable JSON
     empty_retries = 0    # times the model returned no answer (reasoning-only turn)
     not_started_asks = 0  # times a reply before any tool call was sent back to start the work
+    announce_row = 0      # announce-only replies in a row with no tool run between them
+    announce_total = 0    # announce-only replies sent back in this request
     missing_kind_asks = 0  # times a would-be final reply was sent back because a named kind of file does not exist
     empty_rescues = 0    # times an empty reply was sent back because a named file is missing or empty
     length_retries = 0   # consecutive token-limited calls; incomplete, never executed
@@ -25352,6 +25363,39 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                   "asks": not_started_asks, "lost_tokens": lost_tokens})
                 continue
 
+            # Later in the run: a short reply that only announces the next step while the request still has open work. Five of
+            # these in a row used up the completion budget and ended a run with index.html never written. Sent back outside that
+            # budget, naming what is open; bounded in a row (reset by any tool run) and in total, then the old checks apply.
+            if (trajectory is not None and depth == 0 and seen_signatures and not forcing and not unknown
+                    and round_allowed_tools and answer and not answer_asked and PERMISSION_MODE != "plan-only"
+                    and announce_row < ANNOUNCE_ASKS_ROW and announce_total < ANNOUNCE_ASKS_TOTAL
+                    and completion_checks.asks_for_work(request_text)
+                    and completion_checks.announces_action(answer)):
+                try:
+                    open_files = _missing_required_files(trajectory, "", request_text)
+                    open_kinds = [k.upper() + " file" for k in _missing_output_kinds(trajectory, request_text)]
+                    open_parts = [str(p) for p in (trajectory.open_subgoals() or [])] if hasattr(trajectory, "open_subgoals") else []
+                    app_missing = bool(trajectory.no_runnable_app())
+                except Exception as exc:  # noqa: BLE001 -- a check that cannot run must never stop a reply from being taken
+                    _log.warning("announce-only check failed to run: %s", exc)
+                    open_files, open_kinds, open_parts, app_missing = [], [], [], False
+                open_items = ([f"missing or empty files: {', '.join(Path(str(f)).name or str(f) for f in open_files[:4])}"]
+                              if open_files else [])
+                open_items += open_kinds[:2]
+                if not open_items:
+                    open_items = open_parts[:2] or (["a page or app that runs"] if app_missing else [])
+                if open_items:
+                    announce_row += 1
+                    announce_total += 1
+                    if on_result:
+                        on_result("error", "Reply only announced the next step — asking the model to do it.")
+                    messages.append(_harness_turn(completion_checks.announce_only_ask(
+                        open_items, announce_row, "write_file" if (open_files or open_kinds) else "the tool for the next step")))
+                    if trace is not None:
+                        trace.append({"turn": turn, "type": "announce_only", "row": announce_row, "total": announce_total,
+                                      "open": open_items[:3]})
+                    continue
+
             # A reply that would end the run while the request names a kind of file ("one HTML file") that has not
             # been written. This once let a run end after 29 minutes with only a preview page. Sent back at most
             # MISSING_KIND_ASKS times, so a file that truly cannot be made still ends in an honest answer.
@@ -25945,6 +25989,8 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                     trace.append({"turn": turn, "type": "image_withheld" if withheld else "image_attached",
                                   "tool": name})
                 executed = executed or not no_progress
+                if not no_progress:
+                    announce_row = 0
                 continue
             if (PERMISSION_MODE == "plan-only"
                     and result.startswith("Error: plan mode")):
@@ -26014,6 +26060,8 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                   "tool": name, "count": parse_error_retries})
                 continue
             executed = executed or not no_progress
+            if not no_progress:
+                announce_row = 0
             if (not no_progress and not _plan_step_failed(result)
                     and (sig not in seen_signatures or _is_wait_command(name, args))):
                 round_productive = True

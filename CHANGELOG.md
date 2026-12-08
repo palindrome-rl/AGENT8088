@@ -8,6 +8,14 @@ All notable changes to Agent8088 are recorded here. The format follows
 
 ### Fixed
 
+- A run could end with the deliverable never written after the model answered a reminder with a promise instead of a tool
+  call ("Now creating the files.", "Workspace confirmed. Now let me fetch the data."). Each such reply used a completion
+  follow-up, five in a row used them all, and the run ended as "NOT VERIFIED". The start-of-run check only matched replies
+  that began with "let me" or "I'll" and only before the first tool call. A short reply (no code, no question, nothing
+  claimed as done or blocked) whose last sentence announces the next step is now sent back, outside the completion budget,
+  while a requested file is missing or a part of the request is open. The reminder names what is open, from the third time
+  in a row it also offers a way out (say what stops you and finish), and any tool run starts the count over.
+  `max_announce_asks_in_a_row` (default 4) and `max_announce_asks` (default 12) bound it; `0` turns it off.
 - A staged build was ended after its first passing check. The post-check cap counts rounds with no write once a check
   of changed work passes, so a model that then read state to debug the next step ran out of rounds with most of the
   request unbuilt, was told "Checks are complete", and often reported that a turn budget had run out. While a part of
