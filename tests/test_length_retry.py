@@ -143,7 +143,7 @@ def test_agent_call_receives_the_active_models_completion_limit(monkeypatch, eng
     result = engine.run_agent(
         [{"role": "user", "content": "build it"}], max_turns=1
     )
-    assert result == "done"
+    assert result.endswith("\n\ndone")   # after the "no tool was run" verdict
     assert seen == [min(131_072, engine.INITIAL_COMPLETION_CAP or 131_072)]
 
 
