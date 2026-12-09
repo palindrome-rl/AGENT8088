@@ -8,6 +8,9 @@ All notable changes to Agent8088 are recorded here. The format follows
 
 ### Fixed
 
+- Sandboxed commands can no longer read other accounts' home folders or other accounts' Recycle Bin folders, and a
+  recursive search of a whole drive or the whole file system (`find /`, `Get-ChildItem C:\ -Recurse`) with no depth
+  limit is refused with a pointer to a narrower folder.
 - A run could end with the deliverable never written after the model answered a reminder with a promise instead of a tool
   call ("Now creating the files.", "Workspace confirmed. Now let me fetch the data."). Each such reply used a completion
   follow-up, five in a row used them all, and the run ended as "NOT VERIFIED". The start-of-run check only matched replies

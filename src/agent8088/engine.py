@@ -12491,6 +12491,132 @@ def _HOME_CREDENTIAL_FILES(home: Path) -> list:
             home / ".cache" / "huggingface" / "token"]
 
 
+# A drive root or the whole file system: `/`, `/mnt`, `/mnt/c`, `C:\`, `C:/`, `C:`.
+_DRIVE_ROOT = re.compile(r"""^["']?(?:/|/mnt/?|/mnt/[a-z]/?|[a-z]:[\\/]?)["']?$""", re.IGNORECASE)
+# program -> (recursive flag pattern or None when it always recurses, depth-limit flag pattern or None)
+_RECURSIVE_LISTERS = {
+    "find": (None, r"-maxdepth"), "fd": (None, r"-d|--max-depth(=.*)?|--maxdepth"),
+    "fdfind": (None, r"-d|--max-depth(=.*)?"), "du": (None, None),   # sums every size below, whatever depth it prints
+    "tree": (None, r"-L"), "rg": (None, r"--max-depth(=.*)?|-d"),
+    "get-childitem": (r"-recurse|-r|-rec", r"-depth"), "gci": (r"-recurse|-r|-rec", r"-depth"),
+    "ls": (r"-\w*R\w*|-recurse", r"-depth"), "dir": (r"/s|-recurse|-r", r"-depth"),
+    "grep": (r"-\w*[rR]\w*|--recursive|--dereference-recursive", None), "where": (r"/r", None),
+}
+_PATTERN_FIRST = frozenset({"grep", "rg"})
+
+
+def _whole_drive_scan(command: str) -> str:
+    """The drive root a command searches recursively with no depth limit, or "".
+
+    Seen in a test run: `find / -iname '*plan*'` walked every mounted drive, listed other accounts' Recycle Bin
+    folders, and most of a 31-minute run went into such scans. A depth limit (`-maxdepth`, `-Depth`, `-L`) makes it
+    a quick look and is allowed."""
+    for segment in re.split(r"\s*(?:&&|\|\||;|\||\n)\s*", str(command or "")):
+        try:
+            words = shlex.split(segment, posix=False)
+        except ValueError:
+            words = segment.split()
+        if not words:
+            continue
+        program = Path(words[0].strip("\"'")).stem.lower()
+        if program not in _RECURSIVE_LISTERS:
+            continue
+        recursive, depth = _RECURSIVE_LISTERS[program]
+        # PowerShell and cmd flags are case-blind; Unix flags are not (`ls -R` recurses, `ls -r` reverses).
+        case = re.IGNORECASE if program in ("get-childitem", "gci", "dir", "where") else 0
+        args = words[1:]
+        if depth and any(re.fullmatch(depth, w, case) for w in args):
+            continue
+        if recursive and not any(re.fullmatch(recursive, w, case) for w in args):
+            continue
+        operands = [w for w in args if not w.startswith("-") and not (case and w.startswith("/") and len(w) == 2)]
+        if program in _PATTERN_FIRST:
+            operands = operands[1:]
+        for word in operands:
+            if _DRIVE_ROOT.match(word):
+                return word.strip("\"'")
+    return ""
+
+
+# Folders every account on a Windows machine shares, which are not anyone's own.
+_SHARED_PROFILES = frozenset({"public", "default", "default user", "all users", "defaultapppool"})
+_own_sid_cache: list = []
+
+
+def _own_windows_sid() -> str:
+    """This account's SID (`S-1-5-21-...`), or "" when it cannot be found. Looked up once."""
+    if not _own_sid_cache:
+        sid = ""
+        if sys.platform == "win32":
+            try:
+                out = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True,
+                                     timeout=5).stdout
+                match = re.search(r'"(S-1-[\d-]+)"', out or "")
+                sid = match.group(1) if match else ""
+            except (OSError, subprocess.SubprocessError):
+                sid = ""
+        _own_sid_cache.append(sid)
+    return _own_sid_cache[0]
+
+
+_drive_roots_cache: list = []
+
+
+def _windows_drive_roots() -> list:
+    """This computer's drives, found once: the sandbox settings are written before every command, and a disconnected
+    network drive can make each look slow."""
+    if sys.platform != "win32":
+        return []
+    if not _drive_roots_cache:
+        _drive_roots_cache.append([Path(f"{letter}:\\") for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ"
+                                   if os.path.isdir(f"{letter}:\\")])
+    return _drive_roots_cache[0]
+
+
+def _other_accounts_paths(keep: list) -> list:
+    """Other accounts' home folders and Recycle Bin folders, hidden from sandboxed commands.
+
+    Seen in a test run: for "get my deleted file back" the model ran `find /` over every drive and listed the
+    Recycle Bin, including other Windows accounts' folders, and nothing was refused. Their files and the names of
+    what they deleted are not this user's to read. A folder that holds the workspace or another path the agent
+    works in is never hidden. Without this account's SID every Recycle Bin folder is hidden."""
+    hidden = []
+    home = Path.home()
+    users = home.parent
+    # Only a real users folder (C:\Users, /home, /Users): a home of /root has `/` as its parent.
+    try:
+        for entry in (users.iterdir() if users.name.lower() in ("users", "home") and users.parent == Path(users.anchor)
+                      else ()):
+            if (entry.is_dir() and entry.name.lower() != home.name.lower()
+                    and entry.name.lower() not in _SHARED_PROFILES):
+                hidden.append(entry)
+    except OSError:
+        pass
+    own = _own_windows_sid().lower()
+    for drive in _windows_drive_roots():
+        bin_dir = drive / "$Recycle.Bin"
+        try:
+            for entry in bin_dir.iterdir():
+                if entry.name.upper().startswith("S-") and entry.name.lower() != own:
+                    hidden.append(entry)
+        except OSError:
+            continue
+    resolved_keep = []
+    for path in keep:
+        try:
+            resolved_keep.append(Path(path).resolve())
+        except (OSError, RuntimeError):
+            continue
+
+    def holds_kept(folder: Path) -> bool:
+        try:
+            folder = folder.resolve()
+        except (OSError, RuntimeError):
+            return True
+        return any(folder == kept or folder in kept.parents for kept in resolved_keep)
+    return [path for path in hidden if not holds_kept(path)]
+
+
 def _sandbox_settings_data(readonly: bool = False, workspace: Path | None = None,
                            linux_runtime: bool | None = None) -> dict:
     """srt settings in this computer's own paths. `linux_runtime` is for srt running on Linux (here or in WSL),
@@ -12511,6 +12637,8 @@ def _sandbox_settings_data(readonly: bool = False, workspace: Path | None = None
         *_HOME_CREDENTIAL_FILES(home),
     ]
     roots = _secret_scan_roots(workspace)
+    kept = [*roots, ARTIFACTS_ROOT, *ALLOWED_PATHS, *(READ_PATHS or [])]
+    denied += _other_accounts_paths(kept)
     if linux_runtime:
         denied += _existing_secret_files(roots)
     else:
@@ -16729,6 +16857,16 @@ def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) ->
             # permissions") read as "do not use another route" to small models.
             return efficiency.tool_error("blocked_shell_git", refusal, hint, recoverable=True)
         return f"Error: {refusal}"
+
+    if mode == "shell" and not DISPOSABLE_CONTAINER and (root := _whole_drive_scan(command)):
+        _audit("tool_call", tool=name, mode=mode, decision="denied",
+               detail=command[:200], reason="whole_drive_scan")
+        return efficiency.tool_error(
+            "whole_drive_scan",
+            f"A recursive search of the whole of {root} is refused: it can run for many minutes and reads other "
+            "people's and other programs' files.",
+            "Search the workspace or the folder the file is likely in (Documents, Downloads, Desktop), or limit "
+            "the depth (find ... -maxdepth 3).", recoverable=True)
 
     if mode == "shell":
         web_urls = _shell_web_urls(command)
