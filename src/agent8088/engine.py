@@ -24001,6 +24001,8 @@ def _not_verified_reasons(trajectory, reply: str = "") -> list:
     if trajectory is None:
         return []
     reasons = []
+    if trajectory.data.get("work_not_started"):
+        reasons.append("no tool was run, so none of the requested work was done")
     reply = "" if str(reply or "").strip() == NO_ANSWER_TEXT else str(reply or "").replace(NO_FINAL_REPLY_NOTE, "")
     if not reply.strip() and trajectory.mutation_count():
         reasons.append("the model gave no final answer")
@@ -25465,6 +25467,12 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                     # run on a request for work: "do not call any tools" there ends the run with nothing done.
                     messages.append(_harness_turn(_empty_reply_text(trajectory, empty_retries)
                                                   + (completion_checks.lost_reply_note(lost_tokens) if lost_tokens else "")))
+                elif seen_signatures and round_allowed_tools and PERMISSION_MODE != "plan-only":
+                    # Tools have already run, so the request was work, even when no open item is tracked. "Do not call
+                    # any tools" here made the model finish from memory: in test runs it added up CSV files in its
+                    # head, or stopped with a step still to do. Let it either carry on or answer.
+                    messages.append(_harness_turn(_empty_reply_text(trajectory, empty_retries)
+                                                  + (completion_checks.lost_reply_note(lost_tokens) if lost_tokens else "")))
                 else:
                     messages.append(_harness_turn("You did not provide an answer. Reply now with your final answer in "
                         "plain text. Do not think out loud and do not call any tools."))
@@ -25612,6 +25620,11 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                              request=request_text, depth=depth)
                 if unmet and trace is not None:
                     trace.append({"turn": turn, "type": "unmet_after_cap", "unmet": unmet})
+            if (trajectory is not None and depth == 0 and not seen_signatures and round_allowed_tools
+                    and PERMISSION_MODE != "plan-only" and completion_checks.asks_for_work(request_text)):
+                # A request for work that ends before any tool ran did none of it, whatever the reply says. Test runs
+                # ended this way in about 15 seconds ("Let me explore the workspace structure.") and read as done.
+                trajectory.data["work_not_started"] = True
             answer = _with_task_notes(_guard_answer(answer), trajectory)
             if on_answer:
                 on_answer(answer)
@@ -25628,6 +25641,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                                            or trajectory.assurance() not in ("tested", "exercised")))
                                                      or (trajectory is not None
                                                          and (trajectory.check_failing()
+                                                              or bool(trajectory.data.get("work_not_started"))
                                                               or bool(trajectory.unmet_review()))))})
             return answer
 
@@ -26314,6 +26328,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                                            or trajectory.assurance() not in ("tested", "exercised")))
                                                      or (trajectory is not None
                                                          and (trajectory.check_failing()
+                                                              or bool(trajectory.data.get("work_not_started"))
                                                               or bool(trajectory.unmet_review()))))})
                     return answer
                 if post_check_rounds == MAX_POST_CHECK_ROUNDS and not post_check_told:

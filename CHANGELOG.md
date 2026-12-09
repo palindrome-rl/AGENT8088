@@ -8,6 +8,13 @@ All notable changes to Agent8088 are recorded here. The format follows
 
 ### Fixed
 
+- An empty reply could end a run with the work undone. Before any tool had run, a request the work-verb list did not
+  recognise ("drop the unused columns", "follow RUNBOOK.md", "free up disk space", "email the team") was answered with
+  "Reply now with your final answer ... do not call any tools", and the run ended in about 15 seconds. After tools had
+  run, the same ask made the model finish from memory, for example adding up CSV files in its head. The verb list now
+  covers these requests, and once a tool has run an empty reply is asked to continue or answer, never forbidden the
+  tools. A request for work that ends before any tool ran now ends "NOT VERIFIED: no tool was run, so none of the
+  requested work was done" instead of reading as done.
 - A run could end with the deliverable never written after the model answered a reminder with a promise instead of a tool
   call ("Now creating the files.", "Workspace confirmed. Now let me fetch the data."). Each such reply used a completion
   follow-up, five in a row used them all, and the run ended as "NOT VERIFIED". The start-of-run check only matched replies

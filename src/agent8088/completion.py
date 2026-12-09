@@ -298,7 +298,12 @@ def announce_only_ask(items: list, row: int, tool: str = "write_file") -> str:
 _WORK_VERB = re.compile(
     r"\b(?:build|create|make|implement|develop|write|generate|design|code|produce|set\s+up|fix|repair|patch|"
     r"add|update|change|edit|refactor|rename|remove|delete|install|run|start|serve|deploy|test|debug|convert|"
-    r"migrate|port|configure|bundle|compile|render|upgrade|clean|organi[sz]e|download|scrape|analy[sz]e)\b",
+    r"migrate|port|configure|bundle|compile|render|upgrade|clean|organi[sz]e|download|scrape|analy[sz]e|"
+    # Verbs that real requests used and the list above missed. Before any tool has run, a request the list does not
+    # recognise was asked for a final answer with no tools, so "drop the unused columns" or "follow RUNBOOK.md"
+    # ended in seconds with nothing done.
+    r"drop|set|reset|free\s+up|e-?mail|send|bump|follow|work\s+through|restore|revert|merge|commit|move|copy|"
+    r"archive|split|resolve|extract|sort|fill\s+in|replace|apply|execute|migration)\b",
     re.IGNORECASE)
 
 
