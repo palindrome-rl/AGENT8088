@@ -22783,6 +22783,12 @@ CHECKS_FAILED_NOTE = ("Incomplete: the latest automated check failed and was not
 # message that says "the task is complete" would never see them.
 NOT_VERIFIED_HEADLINE = str(APP_CONFIG.get("not_verified_headline", "1")).strip().lower() in (
     "1", "true", "yes", "on")
+# When the last reply answered a completion check only ("the file is there, here is the evidence"), the answer leads
+# with the model's fuller earlier summary of the work, so the user still sees what was done. 0 turns it off.
+KEEP_EARLIER_SUMMARY = str(APP_CONFIG.get("keep_earlier_summary", "1")).strip().lower() in (
+    "1", "true", "yes", "on")
+# Completion checks that find the reply itself wrong, not the work unfinished: such a reply is never kept as the summary.
+_REPLY_REJECTED_KINDS = frozenset({"hands_back", "grounding", "unsaved_code"})
 # What an unmet-check note must start with to count as a clear sign (the common "no fresh verification",
 # "no tests written" and "smoke test unavailable" notes are not: they appear on correct work too).
 _STRONG_UNMET = ("missing or empty", "a file was cut off", "the smoke test failed", "the latest check failed",
@@ -24171,11 +24177,13 @@ def _exit_integrity_note(trajectory) -> str:
         return ""
 
 
-def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str:
+def _with_task_notes(answer: str, trajectory, *, read_only: bool = False, model_reply: str | None = None) -> str:
     """The controller's end-of-run notes, on every way a run can finish: an
-    unverified change, the task-state review, and where any writes landed."""
+    unverified change, the task-state review, and where any writes landed.
+
+    ``model_reply`` is the reply the verdict reads, when ``answer`` carries more than it (an earlier summary)."""
     notes = []
-    model_reply = answer
+    model_reply = answer if model_reply is None else model_reply
     # First: the copy-back changes which files are missing, and the notes and the headline below report that.
     mirror_note = "" if read_only else _mirror_redirected_writes(trajectory)
     if NOT_VERIFIED_HEADLINE and trajectory is not None:
@@ -25602,6 +25610,8 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                         on_trajectory_state()
                     if nudge.kind == "deliverables":
                         deliverables_checked = True
+                    if nudge.kind in _REPLY_REJECTED_KINDS and trajectory is not None:
+                        trajectory.reject_summary(answer)
                     nudge_text, repeated = _completion_nudge_text(trajectory, nudge)
                     messages.append(_harness_turn(nudge_text))
                     if repeated and trace is not None:
@@ -25625,7 +25635,19 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                 # A request for work that ends before any tool ran did none of it, whatever the reply says. Test runs
                 # ended this way in about 15 seconds ("Let me explore the workspace structure.") and read as done.
                 trajectory.data["work_not_started"] = True
-            answer = _with_task_notes(_guard_answer(answer), trajectory)
+            final_reply = _guard_answer(answer)
+            earlier = (trajectory.earlier_summary(answer)
+                       if KEEP_EARLIER_SUMMARY and trajectory is not None and depth == 0
+                       and trajectory.held_reply() == answer else "")
+            if earlier:
+                # The last reply answered a completion check, not the request: lead with the summary of the work. The
+                # verdict still reads the last reply only, since an earlier "I could not" may have been settled after.
+                if trace is not None:
+                    trace.append({"turn": turn, "type": "earlier_summary_kept", "chars": len(earlier)})
+                answer = _with_task_notes(f"{_guard_answer(earlier)}\n\nAfter the final checks: {final_reply}",
+                                          trajectory, model_reply=final_reply)
+            else:
+                answer = _with_task_notes(final_reply, trajectory)
             if on_answer:
                 on_answer(answer)
             if trace is not None:
