@@ -20,6 +20,15 @@ All notable changes to Agent8088 are recorded here. The format follows
   saw what was built or tested. The answer now leads with the model's fuller earlier summary, followed by "After the
   final checks:" and the last reply, with a note when files changed after the summary. Nothing is added when the last
   reply already covers the summary. The verdict still reads the last reply only. `keep_earlier_summary=0` turns it off.
+- File names in a request that are not files to make were demanded as "missing or empty", and the model was told to
+  create them. In test runs it wrote placeholder files into the user's folders, tried to write at the filesystem root,
+  and rewrote files the user had said to keep, and correct work ended "NOT VERIFIED". These are no longer required:
+  examples ("named like `INV-0001_acme.txt`", "(`x.tar.gz` becomes `x (2).tar.gz`)"), the arguments of a usage line
+  ("run as `python logstats.py access.log out.csv`"), names with a stand-in part (`<out_dir>/clean.csv` was looked for
+  as `/clean.csv`; `DEST/<name>-YYYYMMDD.tar.gz`), a quoted name with spaces (which made `PM.png` a required file),
+  markdown link targets, and files the request says to keep, leave, skip or not touch. Verbs inside a quoted name no
+  longer count (`build.gradle` held a "build"). The program a signature starts with is still required
+  ("Write `Clean-Old.ps1 -Path <folder>`").
 - A run could end with the deliverable never written after the model answered a reminder with a promise instead of a tool
   call ("Now creating the files.", "Workspace confirmed. Now let me fetch the data."). Each such reply used a completion
   follow-up, five in a row used them all, and the run ended as "NOT VERIFIED". The start-of-run check only matched replies
