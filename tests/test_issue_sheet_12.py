@@ -137,6 +137,7 @@ def test_the_loop_pushes_back_once_and_then_accepts(eng, monkeypatch):
     monkeypatch.setattr(eng, "exec_tool", lambda name, arguments, depth=0: "ok")
     answer = eng.run_agent([{"role": "user", "content": "Build a web app that shows my sales data."}],
                            max_turns=10, trace=trace, dynamic_turns=False)
-    assert answer.startswith("Done:")
+    # No tool ran, so the claim of installing anything is marked as not verified.
+    assert "\n\nDone:" in answer and "no tool was run" in answer
     assert any(t.get("type") == "completion_check" and t.get("kind") == "hands_back"
                for t in trace), "the reply was not accepted as a final answer"

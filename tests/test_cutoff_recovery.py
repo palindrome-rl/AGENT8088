@@ -87,7 +87,7 @@ def test_a_cutoff_in_prose_is_not_given_the_drafting_hint(engine, monkeypatch):
 def test_a_reply_that_finishes_with_nothing_is_retried_once_with_thinking_off(engine, monkeypatch):
     model = Model(engine, monkeypatch, [_reply("", "stop", reasoning="long thought " * 100), _reply("Hello!")])
     answer = run(engine, tools=("read_text",))
-    assert answer == "Hello!"
+    assert answer.endswith("\n\nHello!") and "no tool was run" in answer
     assert model.thinking == [None, "length_retry"]
     # Nothing has run yet for a request to build something, so the retry asks it to start, not to answer.
     assert "No tool has been called yet" in model.sent[1]

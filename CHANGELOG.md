@@ -8,6 +8,45 @@ All notable changes to Agent8088 are recorded here. The format follows
 
 ### Fixed
 
+- An empty reply could end a run with the work undone. Before any tool had run, a request the work-verb list did not
+  recognise ("drop the unused columns", "follow RUNBOOK.md", "free up disk space", "email the team") was answered with
+  "Reply now with your final answer ... do not call any tools", and the run ended in about 15 seconds. After tools had
+  run, the same ask made the model finish from memory, for example adding up CSV files in its head. The verb list now
+  covers these requests, and once a tool has run an empty reply is asked to continue or answer, never forbidden the
+  tools. A request for work that ends before any tool ran now ends "NOT VERIFIED: no tool was run, so none of the
+  requested work was done" instead of reading as done.
+- The summary of the work could vanish from the final answer. When a completion check sent the model back (a missing
+  file, a secrets-scan hit, a part of the request), its last reply often answered only that check, and the user never
+  saw what was built or tested. The answer now leads with the model's fuller earlier summary, followed by "After the
+  final checks:" and the last reply, with a note when files changed after the summary. Nothing is added when the last
+  reply already covers the summary. The verdict still reads the last reply only. `keep_earlier_summary=0` turns it off.
+- File names in a request that are not files to make were demanded as "missing or empty", and the model was told to
+  create them. In test runs it wrote placeholder files into the user's folders, tried to write at the filesystem root,
+  and rewrote files the user had said to keep, and correct work ended "NOT VERIFIED". These are no longer required:
+  examples ("named like `INV-0001_acme.txt`", "(`x.tar.gz` becomes `x (2).tar.gz`)"), the arguments of a usage line
+  ("run as `python logstats.py access.log out.csv`"), names with a stand-in part (`<out_dir>/clean.csv` was looked for
+  as `/clean.csv`; `DEST/<name>-YYYYMMDD.tar.gz`), a quoted name with spaces (which made `PM.png` a required file),
+  markdown link targets, and files the request says to keep, leave, skip or not touch. Verbs inside a quoted name no
+  longer count (`build.gradle` held a "build"). The program a signature starts with is still required
+  ("Write `Clean-Old.ps1 -Path <folder>`").
+- The protected-file-name rule refused ordinary work. A quoted JSON query (`python3 jqlite.py '.count.key' data.json`)
+  or a quoted search pattern (`grep -n '\.key' x.py`) was refused as if it read a key file, and `git_commit` was refused
+  as "a forbidden shell operation" when its message mentioned `.env` or curl. A quoted jq-style path whose first part is
+  not itself a protected name (and is not a real file) and a quoted pattern with regex syntax given to a search program
+  are no longer read as file names. The git_commit message is no longer checked with the shell rules, since it is
+  never run through a shell. Real access stays refused: `cat .env`, `cat '.env'`, `cat server.key`,
+  `grep 'API.*' .env`, `echo a.pem`. A refusal by this rule now says which rule it was, asks the model not to rename,
+  copy or encode the file to get around it, and says that only the user can allow a path (`allowed_sensitive_files`).
+- A failed check no longer outlives a later clear pass of the same check read through a different output filter
+  (`python test_x.py | grep FAIL`, then `python test_x.py | tail -25` showing only passes). Removing the run's own
+  scratch files after the last passing test (`rm -rf _chk`) no longer counts as a change that needs a new check.
+- A shell step that removes files the request started with, discards uncommitted git work, or drops or deletes
+  data in a database the request started with is now held once per request, with a request to check what remains
+  and back up first; sending it again runs it. The answer names files that were there at the start and are gone.
+  Set `pause_before_destroying = 0` to turn it off.
+- Sandboxed commands can no longer read other accounts' home folders or other accounts' Recycle Bin folders, and a
+  recursive search of a whole drive or the whole file system (`find /`, `Get-ChildItem C:\ -Recurse`) with no depth
+  limit is refused with a pointer to a narrower folder.
 - A run could end with the deliverable never written after the model answered a reminder with a promise instead of a tool
   call ("Now creating the files.", "Workspace confirmed. Now let me fetch the data."). Each such reply used a completion
   follow-up, five in a row used them all, and the run ended as "NOT VERIFIED". The start-of-run check only matched replies

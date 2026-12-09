@@ -42,7 +42,7 @@ def test_agent_loop_receives_the_selected_workflow(engine, monkeypatch):
 
     assert engine.run_agent(
         [{"role": "user", "content": "Implement the queue behavior."}], max_turns=1
-    ) == "done"
+    ).endswith("\n\ndone")
     assert "### workspace-engineering" in seen[0]
 
 
