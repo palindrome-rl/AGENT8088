@@ -1195,6 +1195,7 @@ class TrajectoryState:
             self.data["grounding_asked"] = False
             self.data["look_asked_at"] = None
             self.data["look_asks"] = 0
+            self.data["work_not_started"] = False
         self.data["message_count"] = message_count
         for operation in self.data["operations"]:
             if operation.get("status") == "running":
