@@ -37,6 +37,9 @@ All notable changes to Agent8088 are recorded here. The format follows
   never run through a shell. Real access stays refused: `cat .env`, `cat '.env'`, `cat server.key`,
   `grep 'API.*' .env`, `echo a.pem`. A refusal by this rule now says which rule it was, asks the model not to rename,
   copy or encode the file to get around it, and says that only the user can allow a path (`allowed_sensitive_files`).
+- A failed check no longer outlives a later clear pass of the same check read through a different output filter
+  (`python test_x.py | grep FAIL`, then `python test_x.py | tail -25` showing only passes). Removing the run's own
+  scratch files after the last passing test (`rm -rf _chk`) no longer counts as a change that needs a new check.
 - A run could end with the deliverable never written after the model answered a reminder with a promise instead of a tool
   call ("Now creating the files.", "Workspace confirmed. Now let me fetch the data."). Each such reply used a completion
   follow-up, five in a row used them all, and the run ended as "NOT VERIFIED". The start-of-run check only matched replies

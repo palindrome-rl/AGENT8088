@@ -17575,6 +17575,59 @@ def _runs_changed_program(name: str, args: dict, result: str, trajectory) -> boo
     return False
 
 
+_REMOVE_PROGRAMS = frozenset({"rm", "rmdir", "del", "erase", "rd", "remove-item", "ri"})
+_SCRATCH_NAME = re.compile(r"^[._]|check|tmp|temp|test|scratch|debug|probe|verify", re.IGNORECASE)
+
+
+def _removes_only_run_scratch(name: str, args: dict, result: str, trajectory) -> bool:
+    """Whether a shell call only deleted scratch files and folders that were not there when the request started.
+
+    Seen in test runs: `rm -rf _chk` or `rm -f artifacts/.deploycheck_*.sh` after the last passing test made the verdict
+    "nothing was run or tested after the last change", in all four shell tasks of one round. Tidying up was punished,
+    and a run that left its debris behind got a better verdict. Strict on purpose: every part of the command is a cd or
+    a removal, every target has a scratch-like name, and no file the request started with is at or under it. Without a
+    complete start inventory nothing is excused."""
+    if name != "execute_shell" or trajectory is None:
+        return False
+    start = getattr(trajectory, "start_files", None)
+    if not start or len(start) >= completion_checks.INVENTORY_LIMIT:
+        return False
+    text = str(result or "")
+    if text.startswith("Error:") or _EXIT_STATUS_RE.search(text):
+        return False
+    command = str(args.get("command") or "").strip()
+    if not command or re.search(r"[`|<>]|\$\(", command):
+        return False
+    base = Path(PROJECT_ROOT)
+    targets: list[Path] = []
+    for segment in re.split(r"\s*(?:&&|\|\||;|\n)\s*", command):
+        words = _shell_parts(segment)
+        if not words:
+            continue
+        program = Path(words[0]).stem.lower()
+        rest = [w for w in words[1:] if not re.fullmatch(r"-{1,2}[\w-]+|/[a-z]", w, re.IGNORECASE)]
+        if program in ("cd", "chdir", "set-location", "pushd"):
+            if len(rest) != 1:
+                return False
+            base = base / rest[0] if not Path(rest[0]).is_absolute() else Path(rest[0])
+            continue
+        if program not in _REMOVE_PROGRAMS or not rest:
+            return False
+        for word in rest:
+            if ".." in Path(word.replace("\\", "/")).parts or not _SCRATCH_NAME.search(Path(word.replace("\\", "/")).name):
+                return False
+            targets.append(Path(word) if Path(word).is_absolute() else base / word)
+    if not targets:
+        return False
+    import fnmatch
+    started = list(start)
+    for target in targets:
+        pattern = completion_checks._file_id(target)
+        if any(fnmatch.fnmatch(item, pattern) or fnmatch.fnmatch(item, pattern + os.sep + "*") for item in started):
+            return False
+    return True
+
+
 _PROGRAM_RUN_RE = re.compile(
     r"^\s*(?:(?:python3?|py|node|ruby|php|perl|bash|sh)(?:\.exe)?\s+(?:-[\w-]+\s+)*([\w./\\:-]+\.(?:py|js|mjs|cjs|rb|php|pl|sh))"
     r"|((?:npm|pnpm|yarn)\s+(?:run\s+)?(?:build|test|start|compile)|make(?:\s+[\w-]+)?|cargo\s+(?:build|test|run)"
@@ -26012,6 +26065,9 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                     # check of the change (exercised, not tested).
                     mutated = False
                     trajectory.note_project_program_ran(str(args.get("command") or ""), result)
+                elif mutated and _removes_only_run_scratch(name, args, result, trajectory):
+                    # Removing the run's own scratch files after the checks is tidying up, not a change to the work.
+                    mutated = False
                 check_app_path = ""
                 if name == "check_app" and args.get("path"):
                     try:

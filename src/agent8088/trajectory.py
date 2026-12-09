@@ -890,6 +890,46 @@ def _own_script_passed(command: str, result: str, written, workspace: str = "") 
 _ENV_PREFIX = re.compile(r"^(?:[a-z_][a-z0-9_]*=\S*\s+)+")
 
 
+# Programs that only filter or page the output of the check in front of them.
+_OUTPUT_FILTERS = frozenset({"grep", "egrep", "fgrep", "tail", "head", "sed", "awk", "cat", "less", "more", "sort",
+                             "uniq", "wc", "tee", "findstr", "select-string", "out-string", "select-object", "cut"})
+_PASS_SIGNAL = re.compile(
+    r"\b[1-9]\d*\s+(?:tests?\s+|checks?\s+)?passed\b|^\s*OK(?:\s*\(|\s*$)|\b([1-9]\d*)\s*/\s*\1\b(?:\s+(?:passed|ok|tests?|checks?))?",
+    re.IGNORECASE | re.MULTILINE)
+_ZERO_FAILED = re.compile(r"\b0\s+(?:failed|failures?|errors?)\b|\bfailed\s*[:=]\s*0\b|\berrors?\s*[:=]\s*0\b",
+                          re.IGNORECASE)
+
+
+def _check_before_filters(command: str) -> str:
+    """The check a command runs, without the output filters piped after it, or "" when anything else follows a pipe."""
+    pieces = re.split(r"(?<!\|)\|(?!\|)", str(command or ""))
+    for piece in pieces[1:]:
+        words = piece.split()
+        if not words or PurePath(words[0]).stem.lower() not in _OUTPUT_FILTERS:
+            return ""
+    head = " ".join(pieces[0].split())
+    head = re.sub(r"\s+2>&1$", "", head)
+    return head.lower() if "&&" not in head and ";" not in head and "||" not in head else ""
+
+
+def _same_check_filtered(failed: str, rerun: str) -> bool:
+    """`rerun` runs the very check `failed` ran, and at least one of them pipes it through an output filter."""
+    if not failed or not rerun or "|" not in str(failed) + str(rerun):
+        return False
+    first, second = _check_before_filters(failed), _check_before_filters(rerun)
+    return bool(first) and first == second and _is_check_run(first)
+
+
+def _output_reports_pass(result: str) -> bool:
+    """Output that says tests passed and shows no failure, error or empty run anywhere."""
+    text = _ZERO_FAILED.sub(" ", str(result or ""))
+    if (not text.strip() or _FAILURE_WORDS.search(text) or _REAL_TEST_FAILURE.search(text) or _ZERO_TESTS.search(text)
+            or _RUN_FAILED_RE.search(text) or _TRACEBACK.search(text)):
+        return False
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not _OUTPUT_WRAPPER.fullmatch(ln.strip())]
+    return bool(_PASS_SIGNAL.search(text)) or any(_OWN_PASS_LINE.fullmatch(ln) for ln in lines[-3:])
+
+
 def _same_command(a: str, b: str) -> bool:
     """Whether `b` is the command `a` that failed, run again.
 
@@ -1346,6 +1386,16 @@ class TrajectoryState:
                 and any(_runs_a_written_file(command, [name]) for name in self.data["failing_files"])):
             # The failure was a run of a file the run wrote; that file has now run again, exited cleanly and
             # printed no error, whatever else the command line said.
+            self.data["check_failing"] = False
+            self.data["failing_check"] = ""
+            self.data["failing_files"] = []
+        elif (operation["status"] == "done" and operation["verdict"] != "failed" and command
+                and self.data.get("check_failing")
+                and _same_check_filtered(self.data.get("failing_command"), command)
+                and _output_reports_pass(result)):
+            # The same check, read through a different filter: `python test_x.py | grep -A3 '^FAIL'` failed, and later
+            # `python test_x.py | tail -25` printed only passes. Seen in a test run: the stale failure stayed "the latest
+            # check" to the end and the answer said the work was incomplete after 65 of 65 checks passed.
             self.data["check_failing"] = False
             self.data["failing_check"] = ""
             self.data["failing_files"] = []
