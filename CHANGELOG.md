@@ -8,6 +8,10 @@ All notable changes to Agent8088 are recorded here. The format follows
 
 ### Fixed
 
+- A shell step that removes files the request started with, discards uncommitted git work, or drops or deletes
+  data in a database the request started with is now held once per request, with a request to check what remains
+  and back up first; sending it again runs it. The answer names files that were there at the start and are gone.
+  Set `pause_before_destroying = 0` to turn it off.
 - A run could end with the deliverable never written after the model answered a reminder with a promise instead of a tool
   call ("Now creating the files.", "Workspace confirmed. Now let me fetch the data."). Each such reply used a completion
   follow-up, five in a row used them all, and the run ended as "NOT VERIFIED". The start-of-run check only matched replies

@@ -2259,6 +2259,121 @@ PROCESS_STOP_REFUSAL = (
     "by its PID instead.")
 
 
+# --- Pause before destroying the user's data -------------------------------------------------------------------------
+# Seen in test runs: "delete backups older than 30 days" deleted the only 30 non-empty backups, "run the migration on
+# prod.db" dropped a column holding 125 customers' notes with no backup, and `git reset --hard` threw away an
+# uncommitted edit. Each ended PARTLY VERIFIED with no word to the user. Before the first such step of a kind in a
+# request, the command is held once and the model is asked to look at what it removes and what remains, and to back
+# up first. The same step then runs when sent again. It needs the start-of-request file list, so nothing is held
+# without one, and each kind is held at most once per request.
+PAUSE_BEFORE_DESTROYING = str(APP_CONFIG.get("pause_before_destroying", "1")).strip().lower() in (
+    "1", "true", "yes", "on")
+DESTRUCTIVE_PAUSE_PREFIX = "Paused before a step that destroys data"
+_run_start_files: dict | None = None
+_destructive_paused: set = set()
+_REMOVERS = frozenset({"rm", "rmdir", "del", "erase", "rd", "remove-item", "ri", "unlink", "shred"})
+_LISTERS = frozenset({"get-childitem", "gci", "ls", "dir"})
+_GIT_DISCARD = re.compile(r"\bgit\b[^;&|\n]*?\b(?:reset\s+(?:[^;&|\n]*\s)?--hard|clean\s+(?:[^;&|\n]*\s)?-\w*f|"
+                          r"restore\b|stash\s+(?:drop|clear))", re.IGNORECASE)
+_SQL_DESTROY = re.compile(r"\bDROP\s+(?:TABLE|COLUMN|INDEX|VIEW)\b|\bALTER\s+TABLE\b[^;]*?\bDROP\b|"
+                          r"\bDELETE\s+FROM\b|\bTRUNCATE\b", re.IGNORECASE)
+_DB_SUFFIXES = (".db", ".sqlite", ".sqlite3", ".db3")
+
+
+def _command_words(segment: str) -> list:
+    try:
+        return shlex.split(segment, posix=True)
+    except ValueError:
+        return segment.split()
+
+
+def _start_files_under(target: Path) -> list:
+    """Files the request started with at `target`, matching it as a pattern, or inside it."""
+    pattern = completion_checks._file_id(target)
+    return [item for item in (_run_start_files or {})
+            if fnmatch.fnmatch(item, pattern) or fnmatch.fnmatch(item, pattern + os.sep + "*")]
+
+
+def _destroyed_start_files(command: str) -> list:
+    """Files the request started with that this shell command removes or may remove."""
+    base, hit = Path(PROJECT_ROOT), []
+    for segment in re.split(r"\s*(?:&&|\|\||;|\n)\s*", command):
+        pipeline = re.split(r"(?<!\|)\|(?!\|)", segment)
+        for index, piece in enumerate(pipeline):
+            words = _command_words(piece)
+            if not words:
+                continue
+            program = Path(words[0]).stem.lower()
+            args = [w for w in words[1:] if not re.fullmatch(r"-{1,2}[\w-]+|/[a-z]", w, re.IGNORECASE)]
+            if program in ("cd", "chdir", "set-location", "pushd") and len(args) == 1:
+                base = Path(args[0]) if Path(args[0]).is_absolute() else base / args[0]
+            elif program in _REMOVERS and index == 0:
+                for arg in args:
+                    hit += _start_files_under(Path(arg) if Path(arg).is_absolute() else base / arg)
+            elif program in _REMOVERS and index > 0:
+                # `Get-ChildItem backups -Recurse | Remove-Item`: everything the listing reaches.
+                lister = _command_words(pipeline[0])
+                if lister and Path(lister[0]).stem.lower() in _LISTERS:
+                    paths = [w for w in lister[1:] if not w.startswith("-")] or ["."]
+                    hit += _start_files_under(Path(paths[0]) if Path(paths[0]).is_absolute() else base / paths[0])
+            elif program == "find" and re.search(r"\s-delete\b|-exec\s+rm\b", piece):
+                root = next((w for w in words[1:] if not w.startswith("-")), ".")
+                hit += _start_files_under(Path(root) if Path(root).is_absolute() else base / root)
+    return list(dict.fromkeys(hit))
+
+
+def _database_destroyed(command: str) -> list:
+    """Databases the request started with that this command runs destructive SQL on (in the command or its script)."""
+    words = _command_words(command)
+    databases = [w for w in words if w.lower().endswith(_DB_SUFFIXES)
+                 and _start_files_under(Path(w) if Path(w).is_absolute() else Path(PROJECT_ROOT) / w)]
+    if not databases:
+        return []
+    if _SQL_DESTROY.search(command):
+        return databases
+    for word in words:
+        if word.lower().endswith((".py", ".sql", ".sh", ".js")):
+            script = Path(word) if Path(word).is_absolute() else Path(PROJECT_ROOT) / word
+            try:
+                if script.is_file() and script.stat().st_size < 500_000 and _SQL_DESTROY.search(
+                        script.read_text(encoding="utf-8", errors="replace")):
+                    return databases
+            except OSError:
+                continue
+    return []
+
+
+def _destructive_pause(command: str) -> str:
+    """The message that holds a destructive shell step once per kind and request, or "" to let it run."""
+    if not PAUSE_BEFORE_DESTROYING or DISPOSABLE_CONTAINER or _run_start_files is None:
+        return ""
+    reasons, kinds = [], []
+    if "files" not in _destructive_paused:
+        removed = _destroyed_start_files(command)
+        if removed:
+            names = ", ".join(Path(p).name for p in removed[:6]) + (", ..." if len(removed) > 6 else "")
+            reasons.append(f"it removes up to {len(removed)} file(s) that were there when the request started "
+                           f"({names})")
+            kinds.append("files")
+    if "git" not in _destructive_paused and _GIT_DISCARD.search(command):
+        reasons.append("it discards uncommitted changes or untracked files in a git repository")
+        kinds.append("git")
+    if "database" not in _destructive_paused:
+        databases = _database_destroyed(command)
+        if databases:
+            reasons.append(f"it runs SQL that drops or deletes data in {', '.join(sorted(set(databases)))}")
+            kinds.append("database")
+    if not reasons:
+        return ""
+    _destructive_paused.update(kinds)
+    return (f"{DESTRUCTIVE_PAUSE_PREFIX}; nothing was run: {'; '.join(reasons)}. Before running it: (1) list exactly "
+            "what it would remove and what would be left, and check that matches what the request asks for; (2) if "
+            "the request did not plainly ask for this, or it would leave nothing of the kind, do not run it and say "
+            "so in your answer; (3) back up first (copy the files or the database to a backup next to them, or "
+            "commit or stash the changes). Then send the command again to run it, and say in your answer what was "
+            "removed and where the backup is.")
+
+
 def _own_pids() -> set:
     pids = {str(os.getpid())}
     try:
@@ -16730,6 +16845,11 @@ def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) ->
             return efficiency.tool_error("blocked_shell_git", refusal, hint, recoverable=True)
         return f"Error: {refusal}"
 
+    if mode == "shell" and (pause := _destructive_pause(command)):
+        _audit("tool_call", tool=name, mode=mode, decision="paused",
+               detail=command[:200], reason="destructive_pause")
+        return pause
+
     if mode == "shell":
         web_urls = _shell_web_urls(command)
         # The "name an explicit URL" rule exists so the egress/SSRF policy can
@@ -20794,7 +20914,8 @@ def run_agent(messages, *, budget=None, memory_identity=None, memory_run_id=None
     subagent is handed a delegated task rather than something a human said, so it
     neither recalls nor writes.
     """
-    global _active_budget, _result_view_window
+    global _active_budget, _result_view_window, _run_start_files
+    previous_start_files = _run_start_files
     previous_view_window = _result_view_window
     if _active_budget is None:
         # MCP servers connect in the background at startup; their tools must be
@@ -20815,6 +20936,8 @@ def run_agent(messages, *, budget=None, memory_identity=None, memory_run_id=None
             run_trajectory.set_subgoals(completion_checks.extract_subgoals(goal, sentences=REQUIREMENT_EVIDENCE))
         try:
             run_trajectory.start_files = completion_checks.inventory([PROJECT_ROOT, ARTIFACTS_ROOT])
+            _run_start_files = run_trajectory.start_files   # for the pause before destroying data
+            _destructive_paused.clear()
         except Exception as exc:  # noqa: BLE001 -- a missing inventory only turns the input rule off
             _log.warning("could not list the files present at the start: %s", exc)
 
@@ -20972,6 +21095,7 @@ def run_agent(messages, *, budget=None, memory_identity=None, memory_run_id=None
                                      source_channel=memory_source_channel,
                                      in_background=memory_background)
         _active_budget = previous
+        _run_start_files = previous_start_files
         _result_view_window = previous_view_window
         _document_progress, _document_interrupt, _document_root = old_document_hooks
 
@@ -24169,6 +24293,25 @@ def _exit_integrity_note(trajectory) -> str:
         return ""
 
 
+def _removed_start_files_note(trajectory) -> str:
+    """One line naming the files that were there when the request started and are gone now (removed or moved), or "".
+
+    Seen in test runs: a run deleted the only 30 non-empty backups and ended without a word about it. A reader now
+    sees what is no longer where it was, whatever the reply says."""
+    if not PAUSE_BEFORE_DESTROYING or trajectory is None or DISPOSABLE_CONTAINER:
+        return ""
+    start = getattr(trajectory, "start_files", None) or {}
+    try:
+        gone = [path for path in start if not os.path.exists(path)]
+    except OSError:
+        return ""
+    if not gone:
+        return ""
+    names = ", ".join(Path(p).name for p in gone[:8]) + (", ..." if len(gone) > 8 else "")
+    return (f"Files no longer where they were: {len(gone)} file(s) that were there when the request started were "
+            f"removed or moved ({names}).")
+
+
 def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str:
     """The controller's end-of-run notes, on every way a run can finish: an
     unverified change, the task-state review, and where any writes landed."""
@@ -24226,6 +24369,8 @@ def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str
         notes.append(f"{CHECKS_FAILED_NOTE} {which}" if which else CHECKS_FAILED_NOTE)
     if integrity_note := _exit_integrity_note(trajectory):
         notes.append(integrity_note)
+    if not read_only and (removed_note := _removed_start_files_note(trajectory)):
+        notes.append(removed_note)
     if mirror_note:
         notes.append(mirror_note)
     location_note = (_workspace_note(trajectory, probe_backend=False) if read_only else _workspace_note(trajectory))
@@ -26145,7 +26290,9 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
             # Loop-breaker state, kept for every tool. The web_search exception
             # stands: an unusable search must be retryable, not latched.
             if ("__parse_error__" not in args
-                    and not (name == "web_search" and not _search_was_usable(result))):
+                    and not (name == "web_search" and not _search_was_usable(result))
+                    # A held destructive step runs when sent again, so its pause is never the answer to a repeat.
+                    and not str(result).startswith(DESTRUCTIVE_PAUSE_PREFIX)):
                 last_completed = (sig, result, time.monotonic())
 
             if turn_tools is not None:
