@@ -8,6 +8,9 @@ All notable changes to Agent8088 are recorded here. The format follows
 
 ### Fixed
 
+- A failed check no longer outlives a later clear pass of the same check read through a different output filter
+  (`python test_x.py | grep FAIL`, then `python test_x.py | tail -25` showing only passes). Removing the run's own
+  scratch files after the last passing test (`rm -rf _chk`) no longer counts as a change that needs a new check.
 - A run could end with the deliverable never written after the model answered a reminder with a promise instead of a tool
   call ("Now creating the files.", "Workspace confirmed. Now let me fetch the data."). Each such reply used a completion
   follow-up, five in a row used them all, and the run ended as "NOT VERIFIED". The start-of-run check only matched replies
