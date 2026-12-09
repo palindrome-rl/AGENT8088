@@ -8,6 +8,14 @@ All notable changes to Agent8088 are recorded here. The format follows
 
 ### Fixed
 
+- The protected-file-name rule refused ordinary work. A quoted JSON query (`python3 jqlite.py '.count.key' data.json`)
+  or a quoted search pattern (`grep -n '\.key' x.py`) was refused as if it read a key file, and `git_commit` was refused
+  as "a forbidden shell operation" when its message mentioned `.env` or curl. A quoted jq-style path whose first part is
+  not itself a protected name (and is not a real file) and a quoted pattern with regex syntax given to a search program
+  are no longer read as file names. The git_commit message is no longer checked with the shell rules, since it is
+  never run through a shell. Real access stays refused: `cat .env`, `cat '.env'`, `cat server.key`,
+  `grep 'API.*' .env`, `echo a.pem`. A refusal by this rule now says which rule it was, asks the model not to rename,
+  copy or encode the file to get around it, and says that only the user can allow a path (`allowed_sensitive_files`).
 - A run could end with the deliverable never written after the model answered a reminder with a promise instead of a tool
   call ("Now creating the files.", "Workspace confirmed. Now let me fetch the data."). Each such reply used a completion
   follow-up, five in a row used them all, and the run ended as "NOT VERIFIED". The start-of-run check only matched replies

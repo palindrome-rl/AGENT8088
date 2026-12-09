@@ -1944,14 +1944,58 @@ _LIBREOFFICE_INSTALL_RE = re.compile(
 )
 
 
+# A quoted jq-style path (`'.count.key'`, `".items[0].pem"`): a field lookup, not a file name.
+_QUOTED_QUERY_PATH = re.compile(r"\.[A-Za-z_]\w*(?:(?:\.[A-Za-z_]\w*)|\[[^\]'\"]*\])+")
+# Programs whose first quoted argument is a search pattern, not a path.
+_PATTERN_PROGRAMS = frozenset({"grep", "egrep", "fgrep", "rg", "ag", "ack", "sed", "awk", "findstr",
+                               "select-string", "sls"})
+_REGEX_SYNTAX = re.compile(r"\\[.\w]|[\^$*+?\[\]|(){}]")
+_QUOTED_ARGUMENT = re.compile(r"'([^']*)'|\"([^\"]*)\"")
+_credential_refusal = threading.local()
+
+
+def _quoted_text_not_a_path(command: str, match) -> bool:
+    """A quoted argument that is a query or a search pattern, so the secret-name rule does not apply to it.
+
+    Seen in test runs: `python3 jqlite.py '.count.key' users.json` (a JSON field) and `grep -n '\\.key' x.py` (a regex)
+    were refused as if they read a key file, three times in a row with "do not look for another way". Two narrow
+    shapes only, and only inside quotes, so `cat .env`, `cat '.env'` and `cat server.key` stay refused:
+    - a jq-style path of two or more parts whose first part is not itself a protected name (`.env.local` still is);
+    - a pattern with regex syntax given to a search program in the same command segment (grep, rg, sed, awk...)."""
+    inner = match.group(1) if match.group(1) is not None else match.group(2)
+    if not inner or "/" in inner:
+        return False
+    if _QUOTED_QUERY_PATH.fullmatch(inner):
+        first = "." + re.split(r"[.\[]", inner[1:], maxsplit=1)[0]
+        if _is_sensitive_path(first) or _is_shell_startup_file(first):
+            return False
+        # A hidden file with that exact name (a real `.server.key`) is a file, whatever it looks like.
+        try:
+            return not any((Path(root) / inner).exists() for root in (PROJECT_ROOT, Path.cwd()))
+        except OSError:
+            return False
+    segment = re.split(r"[;&|]", command[:match.start()])[-1].split()
+    words = [w for w in segment if not re.fullmatch(r"[A-Za-z_]\w*=\S*", w)]
+    program = Path(words[0]).stem.lower() if words else ""
+    return program in _PATTERN_PROGRAMS and bool(_REGEX_SYNTAX.search(inner))
+
+
+def last_refusal_was_credential_name() -> bool:
+    """True if the most recent _hard_blocked_shell call in this thread refused for a protected file name."""
+    return bool(getattr(_credential_refusal, "hit", False))
+
+
 def _shell_targets_credential_path(command: str) -> bool:
     """Refuse shell access to the same protected paths as file tools.
 
     Shell tokenisation is intentionally conservative: an `echo` mentioning a
     protected path is refused too, because a model cannot safely distinguish a
-    display from a read/write use across shell wrappers and substitutions.
+    display from a read/write use across shell wrappers and substitutions. The
+    one exception is a quoted query or search pattern (_quoted_text_not_a_path).
     """
-    tokens = re.split(r"[\s;&|<>`$()'\"=]+", command.replace("\\", "/"))
+    checked = _QUOTED_ARGUMENT.sub(
+        lambda m: " " if _quoted_text_not_a_path(command, m) else m.group(0), command)
+    tokens = re.split(r"[\s;&|<>`$()'\"=]+", checked.replace("\\", "/"))
     return any(
         token and (_is_sensitive_path(token) or _is_shell_startup_file(token))
         for token in tokens
@@ -2347,6 +2391,7 @@ def last_refusal_was_process_stop() -> bool:
 def _hard_blocked_shell(command: str, _depth: int = 0) -> bool:
     if _depth == 0:
         _process_refusal.hit = False
+        _credential_refusal.hit = False
     if _is_unrecoverable_command(command):
         return True
     if _command_text_stops_processes(command):
@@ -2361,6 +2406,7 @@ def _hard_blocked_shell(command: str, _depth: int = 0) -> bool:
     if _git_read_targets_sensitive_file(command):
         return True
     if _shell_targets_credential_path(command):
+        _credential_refusal.hit = True
         return True
     if _command_parser_limit_exceeded(command):
         return True
@@ -16718,11 +16764,23 @@ def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) ->
                 "(~350 MB, may need admin). Do not retry or work around this. Tell the user "
                 "to run `agent8088 --libreoffice-setup` themselves, then stop.")
 
-    if mode == "shell" and _hard_blocked_shell(command) and not remote_git_approved:
+    # git_commit runs `git commit -m <message>` as an argument list, never through a shell, so the message is text, not
+    # a command. Checking it with the shell rules refused a commit whose message mentioned `.env`, as "a forbidden
+    # shell operation" whose suggested fix was to use git_commit.
+    policy_command = (_process_display(_git_prefix(args) + ["commit", "-m", "MESSAGE"])
+                      if name == "git_commit" else command)
+    if mode == "shell" and _hard_blocked_shell(policy_command) and not remote_git_approved:
         _audit("tool_call", tool=name, mode=mode, decision="denied",
                detail=command[:200], reason="hard_blocked_shell")
         if last_refusal_was_process_stop():
             return PROCESS_STOP_REFUSAL
+        if last_refusal_was_credential_name():
+            # Say which rule it was: told only "forbidden", a model probed which names were blocked and added an
+            # unrequested override to the user's code.
+            return ("Error: This command names a file treated as a credential (such as .env, *.key, *.pem or a shell "
+                    "startup file), so Agent8088 refuses it. Do not rename, copy or encode the file to get around "
+                    "this. If the task needs this file, say so in your answer: only the user can allow a specific "
+                    "path, with allowed_sensitive_files in config.txt.")
         refusal = "This shell operation is forbidden by Agent8088's safety policy."
         if hint := _git_tools_hint(command):
             # Its own suggested_action: the generic one ("do not bypass
@@ -16731,7 +16789,7 @@ def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) ->
         return f"Error: {refusal}"
 
     if mode == "shell":
-        web_urls = _shell_web_urls(command)
+        web_urls = _shell_web_urls(policy_command)
         # The "name an explicit URL" rule exists so the egress/SSRF policy can
         # check a fetch's destination on a user's machine. It also fires on any
         # mention of curl/wget (`command -v curl`, `apt-get install curl`). A
@@ -16768,7 +16826,7 @@ def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) ->
     if mode == "mcp" and spec.get("mcp_read_only"):
         gated_modes = tuple(item for item in gated_modes if item != "mcp")
     if mode in gated_modes and not remote_git_approved and not check_permission(
-            mode, command, path_zone, bool(spec.get("host")), approval_key):
+            mode, policy_command if mode == "shell" else command, path_zone, bool(spec.get("host")), approval_key):
         if PERMISSION_MODE == "plan-only" and allow_plan:
             return _plan_mode_block_message()
         # A profile pinned to readonly is refused outright. Escalations from a
