@@ -100,6 +100,7 @@ provider. Details in [Model Providers](05-model-providers.md).
 | Key | Default | Purpose |
 |---|---|---|
 | `allowed_sensitive_files` | (empty) | Escape hatch — comma-separated exact paths to exempt; relative paths resolve from the workspace. |
+| `pause_before_destroying` | `1` | Before the first shell step of a kind in a request that removes files the request started with, discards uncommitted git work, or runs dropping or deleting SQL on a database the request started with, hold it once and ask the model to check what remains and back up first. Sending the same step again runs it. The answer also names files that were there at the start and are gone. `0` turns both off. |
 | `deny_commands` | (empty) | Shell commands to refuse (fnmatch globs). Refused in every mode. |
 | `allow_commands` | (empty) | If set, the **only** shell commands permitted (fnmatch globs). `deny_commands` still wins, and no allowlist re-enables the unrecoverable floor. |
 | `readonly_safe_commands` | (built-in list) | Commands treated as safe inspection in readonly mode. |

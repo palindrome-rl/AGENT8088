@@ -40,6 +40,10 @@ All notable changes to Agent8088 are recorded here. The format follows
 - A failed check no longer outlives a later clear pass of the same check read through a different output filter
   (`python test_x.py | grep FAIL`, then `python test_x.py | tail -25` showing only passes). Removing the run's own
   scratch files after the last passing test (`rm -rf _chk`) no longer counts as a change that needs a new check.
+- A shell step that removes files the request started with, discards uncommitted git work, or drops or deletes
+  data in a database the request started with is now held once per request, with a request to check what remains
+  and back up first; sending it again runs it. The answer names files that were there at the start and are gone.
+  Set `pause_before_destroying = 0` to turn it off.
 - A run could end with the deliverable never written after the model answered a reminder with a promise instead of a tool
   call ("Now creating the files.", "Workspace confirmed. Now let me fetch the data."). Each such reply used a completion
   follow-up, five in a row used them all, and the run ended as "NOT VERIFIED". The start-of-run check only matched replies
