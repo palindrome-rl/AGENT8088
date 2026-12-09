@@ -247,10 +247,63 @@ def only_announces_next_step(reply: str) -> bool:
     return bool(_NEXT_STEP_START.match(text))
 
 
+# --- 1a'. The same, in the middle of a run ----------------------------------------------
+#
+# After the first tool call the model may still answer with a promise instead of a call: "Now creating the files.", "Workspace
+# confirmed. Now let me fetch the data." The start-of-run check above does not match these (it needs "let me" / "I'll" at the
+# very start), and the completion checks that did catch them spend the shared budget, so five such replies in a row ended a run with
+# index.html never written. This detector is wider but only says yes when the LAST sentence is an announcement, the reply is short,
+# has no code, no question, and no claim that anything is finished, failed or blocked.
+_SENTENCE_BREAK = re.compile(r"(?<=[.!:;])\s+|\n+")
+_INTENT_SENTENCE = re.compile(
+    r"^\W*(?:(?:ok(?:ay)?|sure|alright|great|good|so|and|now|next|then|first|finally|okay)\W+)*"
+    r"(?:let\s+me|let['’]s|i['’]ll|i\s+will|i\s+am\s+going\s+to|i['’]m\s+going\s+to|i\s+need\s+to|i\s+should|i\s+must|i\s+can\s+now|"
+    r"i['’]m\s+(?:now\s+)?\w+ing|i\s+am\s+(?:now\s+)?\w+ing|time\s+to|proceeding|moving\s+on|going\s+to|"
+    r"(?:creating|writing|building|fetching|starting|generating|saving|adding|downloading|installing|running|checking|"
+    r"drawing|implementing|setting\s+up|putting|assembling|making|loading|reading|inspecting|testing)\b)", re.IGNORECASE)
+_CLAIM_OR_STOP = re.compile(
+    r"\b(?:done|complete[d]?|finished|all\s+set|summary|here\s+is|here['’]s|you\s+can\s+(?:now\s+)?(?:open|play|run|find|see)|"
+    r"unable|cannot|can['’]t|could\s+not|couldn['’]t|blocked|not\s+possible|impossible|failed|error|"
+    r"has\s+been|have\s+been|was\s+(?:created|written|saved|built)|were\s+(?:created|written|saved|built)|"
+    r"i\s+(?:created|wrote|built|saved|made|finished|completed))\b", re.IGNORECASE)
+ANNOUNCE_MAX_CHARS = 400
+
+
+def announces_action(reply: str) -> bool:
+    """A short reply whose last sentence only says what the model will do next, with nothing finished, failed or asked in it."""
+    text = (reply or "").strip()
+    if not text or len(text) > ANNOUNCE_MAX_CHARS or "```" in text or "<tool_call" in text:
+        return False
+    if "?" in text or _CLAIM_OR_STOP.search(text):
+        return False
+    parts = [p.strip() for p in _SENTENCE_BREAK.split(text) if p and p.strip(" \t.!:;-*#>")]
+    if not parts:
+        return False
+    return bool(_INTENT_SENTENCE.match(parts[-1]))
+
+
+def announce_only_ask(items: list, row: int, tool: str = "write_file") -> str:
+    """The reminder for a reply that only announced the next step while work is still open.
+
+    `row` counts these replies in a row with no tool run between them. The first names the open items and the tool; from the
+    third the model is also given a way out (say what stops it and finish) so a model that cannot do the step is not nagged."""
+    shown = "; ".join(_short_item(i, 80) for i in list(items)[:3]) or "the work the request asks for"
+    text = (f"Your last reply only said what you will do, so nothing changed. Still open: {shown}. "
+            f"Call {tool} now, with the real content, not a plan. A reply that only says what you will do does not do it.")
+    if row >= 3:
+        text += " If you cannot do this, say in one sentence exactly what is stopping you, and give your final answer."
+    return text
+
+
 _WORK_VERB = re.compile(
     r"\b(?:build|create|make|implement|develop|write|generate|design|code|produce|set\s+up|fix|repair|patch|"
     r"add|update|change|edit|refactor|rename|remove|delete|install|run|start|serve|deploy|test|debug|convert|"
-    r"migrate|port|configure|bundle|compile|render|upgrade|clean|organi[sz]e|download|scrape|analy[sz]e)\b",
+    r"migrate|port|configure|bundle|compile|render|upgrade|clean|organi[sz]e|download|scrape|analy[sz]e|"
+    # Verbs that real requests used and the list above missed. Before any tool has run, a request the list does not
+    # recognise was asked for a final answer with no tools, so "drop the unused columns" or "follow RUNBOOK.md"
+    # ended in seconds with nothing done.
+    r"drop|set|reset|free\s+up|e-?mail|send|bump|follow|work\s+through|restore|revert|merge|commit|move|copy|"
+    r"archive|split|resolve|extract|sort|fill\s+in|replace|apply|execute|migration)\b",
     re.IGNORECASE)
 
 
@@ -348,8 +401,79 @@ _OUTPUT_CUE = re.compile(
     r"compose|render|call(?:ed)?|name(?:d)?|as)\b", re.IGNORECASE)
 _INPUT_CUE = re.compile(
     r"\b(?:read|reads|open|opens|load|loads|parse|parses|from|using|use|input|given|attached|"
-    r"existing|edit|modify|update|fix|refactor|review|analy[sz]e|inspect|look\s+at|based\s+on)\b",
+    r"existing|edit|modify|update|fix|refactor|review|analy[sz]e|inspect|look\s+at|based\s+on|"
+    # Things done to files that are already there, never a request to make them: "keep `dist/vendor.js`",
+    # "don't move `project-x/`", "never delete a file git tracks", "rename `Old Name.md`".
+    r"keep|keeps|leave|leaves|stay|stays|move|moves|rename|renames|delete|deletes|remove|removes|touch|"
+    r"commit|tracks?|skip|skips|ignore|ignores|except|exclude|excludes)\b",
     re.IGNORECASE)
+# A name given as an example, not as the file to make: "named like `INV-0001_acme.txt`", "e.g. `x.tar.gz`".
+_EXAMPLE_CUE = re.compile(
+    r"\b(?:like|e\.\s?g|for\s+example|for\s+instance|such\s+as)\b|\be\.g\.", re.IGNORECASE)
+# "... (`report.json` for that example)", "`x.tar.gz` becomes `x (2).tar.gz`": a sample of what happens to a name.
+_EXAMPLE_AFTER = re.compile(
+    r"^[`'\"]?\s*(?:\)|,)?\s*(?:for\s+(?:that|this|the)\s+example|as\s+an\s+example|becomes|turns\s+into|->|→)",
+    re.IGNORECASE)
+# A name with a stand-in part: `<out_dir>/clean.csv`, `{name}.md`, `$OUT/x.json`, `DEST/<name>-YYYYMMDD.tar.gz`. The
+# real path is not known from the request, so no single file can be called missing.
+_PLACEHOLDER_BEFORE = re.compile(r"(?:[>}$*])[\\/]?$")
+_PLACEHOLDER_IN = re.compile(r"<[^<>]*>|\{[^{}]*\}|\$\w|\b(?:YYYY|YY|MM|DD|HH|HHMMSS|YYYYMMDD|NAME|SLUG)\b|^-|"
+                             r"(?:^|[\\/])[A-Z][A-Z0-9_]+[\\/]")
+# "Files named `Thumbs.db` or `desktop.ini` ... are skipped", "`rebuild/` or `notes.log.md`, stay": named to be left alone.
+# Only a list of names may come between ("`a`, `b` or `c`, stay"), so "Write `clean.py` so big files are skipped"
+# still asks for clean.py.
+_KEPT_AFTER = re.compile(
+    r"^[`'\")]?(?:\s*(?:,|\bor\b|\band\b)\s*(?:`[^`\n]*`|[\w./\\-]+))*\s*,?\s*"
+    r"(?:(?:are|is)\s+(?:skipped|ignored|left\s+alone|kept|excluded|not\s+touched)|stays?|untouched)\b",
+    re.IGNORECASE)
+_BACKTICK_SPAN = re.compile(r"`([^`\n]+)`")
+
+
+def _outside_spans(matches, sentence: str) -> list:
+    """The cue matches that are words of the sentence, not part of a quoted name: `build.gradle` holds no "build"."""
+    spans = _spans(sentence)
+    return [m for m in matches if not any(s <= m.start() < e for s, e, _ in spans)]
+_QUOTED_SPAN = re.compile(r"\"([^\"\n]+)\"|'([^'\n]+)'")
+
+
+def _spans(sentence: str) -> list[tuple[int, int, str]]:
+    """(start, end, text) of each backticked or quoted part of a sentence."""
+    found = [(m.start(1), m.end(1), m.group(1)) for m in _BACKTICK_SPAN.finditer(sentence)]
+    for m in _QUOTED_SPAN.finditer(sentence):
+        group = 1 if m.group(1) is not None else 2
+        if not any(s <= m.start(group) < e for s, e, _ in found):
+            found.append((m.start(group), m.end(group), m.group(group)))
+    return found
+
+
+def _not_a_deliverable(sentence: str, start: int, end: int, cue_end: int) -> bool:
+    """The name at sentence[start:end] is an example, a usage line, a pattern or a link target, not a file to make.
+
+    Seen in test runs, each one demanded as a "missing" file:
+    - examples: "named like `invoices/INV-0001_acme-corp.txt`", "(`x.tar.gz` becomes `x (2).tar.gz`)";
+    - usage lines: "run as `python logstats.py access.log stats.json`", "`./runonce.sh nightly-report /opt/report.sh`";
+    - patterns: "`<out_dir>/clean.csv`" was looked for as `/clean.csv` at the filesystem root, and the model was told
+      to write there;
+    - a quoted name with spaces: "`Screenshot 2026-03-04 at 9.30.00 PM.png`" became a required `PM.png`;
+    - link targets: "`[text](path.md)`"."""
+    for s, e, text in _spans(sentence):
+        if s <= start < e and (re.search(r"\s", text.strip()) or text.lstrip().startswith(("[", "-"))):
+            # The program a command line or signature starts with is still the file to write:
+            # "Write `Clean-Old.ps1 -Path <folder> -Days <n>`". Its arguments are not.
+            lead = len(text) - len(text.lstrip())
+            if start - s - lead in (0, 2) and sentence[s + lead:start] in ("", "./", ".\\"):
+                break
+            return True
+    if _EXAMPLE_CUE.search(sentence[cue_end:start]):
+        return True
+    if _EXAMPLE_AFTER.match(sentence[end:end + 40]) or _KEPT_AFTER.match(sentence[end:end + 120]):
+        return True
+    before = sentence[max(0, start - 2):start]
+    if before.endswith(("](", "(<")):
+        return True
+    if _PLACEHOLDER_BEFORE.search(sentence[max(0, start - 24):start]):
+        return True
+    return bool(_PLACEHOLDER_IN.search(sentence[start:end]))
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9`'\"(])|\n+")
 
 
@@ -385,20 +509,29 @@ def named_output_paths(request: str) -> list[str]:
     file it reads is not something the run has to produce.
     """
     found: list[str] = []
+    patterned: set[str] = set()   # file names that also appear with a stand-in part (`<out_dir>/answers.json`)
     for sentence in _SENTENCE_SPLIT.split(_prose(request)):
         for match in _PATH_TOKEN.finditer(sentence):
+            if _not_a_deliverable(sentence, match.start(), match.end(), 0) and (
+                    _PLACEHOLDER_BEFORE.search(sentence[max(0, match.start() - 24):match.start()])
+                    or _PLACEHOLDER_IN.search(match.group(1))):
+                patterned.add(PurePath(match.group(1).replace("\\", "/")).name.lower())
             before = sentence[:match.start()]
-            cues = list(_OUTPUT_CUE.finditer(before))
+            cues = _outside_spans(_OUTPUT_CUE.finditer(before), sentence)
             output = [m.end() for m in cues]
-            inputs = [m.end() for m in _INPUT_CUE.finditer(before)]
+            inputs = [m.end() for m in _outside_spans(_INPUT_CUE.finditer(before), sentence)]
             if not output or (inputs and max(inputs) > max(output)):
                 continue
             if _is_optional_file(sentence, match.start(), cues[-1].start()):
                 continue
+            if _not_a_deliverable(sentence, match.start(), match.end(), cues[-1].end()):
+                continue
             path = match.group(1).rstrip(".")
             if path not in found:
                 found.append(path)
-    return found
+    # The bare name of a file the request also places under a stand-in folder lives in that folder, not at the top.
+    return [p for p in found if PurePath(p.replace("\\", "/")).name.lower() not in patterned
+            or len(PurePath(p.replace("\\", "/")).parts) > 1]
 
 
 def _candidates(path: str, roots: Iterable[Path]) -> list[Path]:
@@ -442,10 +575,15 @@ def named_output_dirs(request: str) -> list[str]:
         spots += [(m.start(), _dir_word_name(m)) for m in _DIR_WORD.finditer(sentence)]
         for start, path in spots:
             before = sentence[:start]
-            output = [m.end() for m in _OUTPUT_CUE.finditer(before)]
-            inputs = [m.end() for m in _INPUT_CUE.finditer(before)]
+            output = [m.end() for m in _outside_spans(_OUTPUT_CUE.finditer(before), sentence)]
+            inputs = [m.end() for m in _outside_spans(_INPUT_CUE.finditer(before), sentence)]
             if (not output or (inputs and max(inputs) > max(output)) or not path
                     or path in found or path in (".", "..", "~")):
+                continue
+            # An example, a usage line or a stand-in name ("`./backup.sh SRC DEST`", "like `rebuild/`") is not a
+            # folder to fill; nor is a name in capitals, which requests use for a value the user supplies.
+            if (_not_a_deliverable(sentence, start, start + len(path), max(output))
+                    or re.fullmatch(r"[A-Z][A-Z0-9_]*", path.split("/")[-1].split("\\")[-1])):
                 continue
             found.append(path)
     return found

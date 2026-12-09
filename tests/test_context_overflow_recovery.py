@@ -51,7 +51,8 @@ def test_overflow_compacts_and_retries_once_with_a_smaller_budget(engine, monkey
     trace = []
     answer = engine.run_agent(_history(engine), max_turns=1, trace=trace,
                               provider_name="vllm", model_name="m")
-    assert answer == "recovered"
+    # No tool ran for this work request, so a verdict line comes first; the reply is what this test checks.
+    assert answer.endswith("\n\nrecovered")
     assert compactions == [1]
     assert len(calls) == 2 and calls[1] <= calls[0] // 2 + 1
     assert {"turn": 0, "type": "context_overflow_recovery", "ok": True} in trace
@@ -71,7 +72,7 @@ def test_failed_compaction_drops_old_tool_output_instead(engine, monkeypatch):
                         lambda *a, **k: (_ for _ in ()).throw(_overflow()))
     monkeypatch.setattr(engine, "_active_model_token_limits", lambda *a: (32768, 4000))
     assert engine.run_agent(_history(engine), max_turns=1, provider_name="vllm",
-                            model_name="m") == "recovered"
+                            model_name="m").endswith("\n\nrecovered")
     retried = seen[1]
     assert sum(engine._DROPPED_TOOL_OUTPUT in text for text in retried) >= 4
     assert retried[0] == "please fix the build"  # the human's words are never cut

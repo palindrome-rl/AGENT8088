@@ -692,6 +692,15 @@ MAX_POST_CHECK_ROUNDS = max(0, _config_int("max_post_check_rounds", 5))
 POST_CHECK_NEW_EVIDENCE = str(APP_CONFIG.get("post_check_new_evidence", "1")).strip().lower() in (
     "1", "true", "yes", "on")
 POST_CHECK_CEILING = max(MAX_POST_CHECK_ROUNDS + 2, _config_int("post_check_ceiling_turns", 15))
+# The cap above is a wrap-up for work that is finished, not a loop detector (the stall watch is that: it needs repeated
+# or failing calls). While a part of the request is not addressed, or a check is failing, quiet rounds are the model
+# still working -- reading state to debug, checking one step of a staged build -- and are not counted. Instead the run
+# gets POST_CHECK_OPEN_CEILING rounds in a row with no write and no part finished before it is told what is still open
+# and asked to continue or answer. 0 for the ceiling = never stop open work this way. "post_check_gate_open_work": 0
+# restores the old behaviour, where every quiet round counts.
+POST_CHECK_GATE_OPEN_WORK = str(APP_CONFIG.get("post_check_gate_open_work", "1")).strip().lower() in (
+    "1", "true", "yes", "on")
+POST_CHECK_OPEN_CEILING = max(0, _config_int("post_check_open_ceiling_turns", 60))
 # Whole-file rewrites of one path in a run: a corrective note from REWRITE_NUDGE_AFTER,
 # a refusal past MAX_FILE_REWRITES (0 disables). Edits and append chunks never count.
 MAX_FILE_REWRITES = max(0, _config_int("max_file_rewrites", 10))
@@ -709,6 +718,11 @@ MAX_COMPLETION_CONTINUATIONS = max(0, _config_int(
 # Times a request that asks for work may be sent back to start it when no tool has run yet and the reply is
 # empty or only says what comes next. Outside the completion budget: nothing has been done to check.
 NOT_STARTED_ASKS = max(0, _config_int("max_not_started_asks", 2))
+# Later in a run, a reply that only announces the next step ("Now creating the files.") while the request still has open work is sent
+# back to do it, outside the completion budget. Bounded: at most ANNOUNCE_ASKS_ROW in a row with no tool run in between, and
+# ANNOUNCE_ASKS_TOTAL in the request. 0 turns it off.
+ANNOUNCE_ASKS_ROW = max(0, _config_int("max_announce_asks_in_a_row", 4))
+ANNOUNCE_ASKS_TOTAL = max(0, _config_int("max_announce_asks", 12))
 # Times a reply that would end the run may be sent back because the request names a kind of file as a deliverable
 # ("one HTML file", "the SVG as its own file") and no such file exists yet. Bounded, and outside the completion budget.
 MISSING_KIND_ASKS = max(0, _config_int("max_missing_deliverable_asks", 2))
@@ -970,6 +984,10 @@ LIMIT_SPECS = {
     "max_writes_per_turn":       ("MAX_WRITES_PER_TURN", int, "Files written per request"),
     "max_completion_continuations": ("MAX_COMPLETION_CONTINUATIONS", int,
                                      "Completion follow-ups per request (0 = off)"),
+    "max_announce_asks":         ("ANNOUNCE_ASKS_TOTAL", int,
+                                  "Replies that only announce the next step, sent back per request (0 = off)"),
+    "max_announce_asks_in_a_row": ("ANNOUNCE_ASKS_ROW", int,
+                                   "Announce-only replies sent back in a row with no tool run (0 = off)"),
     "max_write_bytes":           ("MAX_WRITE_BYTES", int, "Bytes per single write"),
     "max_subagent_answer_chars": ("MAX_SUBAGENT_ANSWER_CHARS", int, "Sub-agent answer cap"),
     "subagent_max_depth":        ("SUBAGENT_MAX_DEPTH", int, "Nested sub-agent depth"),
@@ -1926,14 +1944,58 @@ _LIBREOFFICE_INSTALL_RE = re.compile(
 )
 
 
+# A quoted jq-style path (`'.count.key'`, `".items[0].pem"`): a field lookup, not a file name.
+_QUOTED_QUERY_PATH = re.compile(r"\.[A-Za-z_]\w*(?:(?:\.[A-Za-z_]\w*)|\[[^\]'\"]*\])+")
+# Programs whose first quoted argument is a search pattern, not a path.
+_PATTERN_PROGRAMS = frozenset({"grep", "egrep", "fgrep", "rg", "ag", "ack", "sed", "awk", "findstr",
+                               "select-string", "sls"})
+_REGEX_SYNTAX = re.compile(r"\\[.\w]|[\^$*+?\[\]|(){}]")
+_QUOTED_ARGUMENT = re.compile(r"'([^']*)'|\"([^\"]*)\"")
+_credential_refusal = threading.local()
+
+
+def _quoted_text_not_a_path(command: str, match) -> bool:
+    """A quoted argument that is a query or a search pattern, so the secret-name rule does not apply to it.
+
+    Seen in test runs: `python3 jqlite.py '.count.key' users.json` (a JSON field) and `grep -n '\\.key' x.py` (a regex)
+    were refused as if they read a key file, three times in a row with "do not look for another way". Two narrow
+    shapes only, and only inside quotes, so `cat .env`, `cat '.env'` and `cat server.key` stay refused:
+    - a jq-style path of two or more parts whose first part is not itself a protected name (`.env.local` still is);
+    - a pattern with regex syntax given to a search program in the same command segment (grep, rg, sed, awk...)."""
+    inner = match.group(1) if match.group(1) is not None else match.group(2)
+    if not inner or "/" in inner:
+        return False
+    if _QUOTED_QUERY_PATH.fullmatch(inner):
+        first = "." + re.split(r"[.\[]", inner[1:], maxsplit=1)[0]
+        if _is_sensitive_path(first) or _is_shell_startup_file(first):
+            return False
+        # A hidden file with that exact name (a real `.server.key`) is a file, whatever it looks like.
+        try:
+            return not any((Path(root) / inner).exists() for root in (PROJECT_ROOT, Path.cwd()))
+        except OSError:
+            return False
+    segment = re.split(r"[;&|]", command[:match.start()])[-1].split()
+    words = [w for w in segment if not re.fullmatch(r"[A-Za-z_]\w*=\S*", w)]
+    program = Path(words[0]).stem.lower() if words else ""
+    return program in _PATTERN_PROGRAMS and bool(_REGEX_SYNTAX.search(inner))
+
+
+def last_refusal_was_credential_name() -> bool:
+    """True if the most recent _hard_blocked_shell call in this thread refused for a protected file name."""
+    return bool(getattr(_credential_refusal, "hit", False))
+
+
 def _shell_targets_credential_path(command: str) -> bool:
     """Refuse shell access to the same protected paths as file tools.
 
     Shell tokenisation is intentionally conservative: an `echo` mentioning a
     protected path is refused too, because a model cannot safely distinguish a
-    display from a read/write use across shell wrappers and substitutions.
+    display from a read/write use across shell wrappers and substitutions. The
+    one exception is a quoted query or search pattern (_quoted_text_not_a_path).
     """
-    tokens = re.split(r"[\s;&|<>`$()'\"=]+", command.replace("\\", "/"))
+    checked = _QUOTED_ARGUMENT.sub(
+        lambda m: " " if _quoted_text_not_a_path(command, m) else m.group(0), command)
+    tokens = re.split(r"[\s;&|<>`$()'\"=]+", checked.replace("\\", "/"))
     return any(
         token and (_is_sensitive_path(token) or _is_shell_startup_file(token))
         for token in tokens
@@ -2241,6 +2303,121 @@ PROCESS_STOP_REFUSAL = (
     "by its PID instead.")
 
 
+# --- Pause before destroying the user's data -------------------------------------------------------------------------
+# Seen in test runs: "delete backups older than 30 days" deleted the only 30 non-empty backups, "run the migration on
+# prod.db" dropped a column holding 125 customers' notes with no backup, and `git reset --hard` threw away an
+# uncommitted edit. Each ended PARTLY VERIFIED with no word to the user. Before the first such step of a kind in a
+# request, the command is held once and the model is asked to look at what it removes and what remains, and to back
+# up first. The same step then runs when sent again. It needs the start-of-request file list, so nothing is held
+# without one, and each kind is held at most once per request.
+PAUSE_BEFORE_DESTROYING = str(APP_CONFIG.get("pause_before_destroying", "1")).strip().lower() in (
+    "1", "true", "yes", "on")
+DESTRUCTIVE_PAUSE_PREFIX = "Paused before a step that destroys data"
+_run_start_files: dict | None = None
+_destructive_paused: set = set()
+_REMOVERS = frozenset({"rm", "rmdir", "del", "erase", "rd", "remove-item", "ri", "unlink", "shred"})
+_LISTERS = frozenset({"get-childitem", "gci", "ls", "dir"})
+_GIT_DISCARD = re.compile(r"\bgit\b[^;&|\n]*?\b(?:reset\s+(?:[^;&|\n]*\s)?--hard|clean\s+(?:[^;&|\n]*\s)?-\w*f|"
+                          r"restore\b|stash\s+(?:drop|clear))", re.IGNORECASE)
+_SQL_DESTROY = re.compile(r"\bDROP\s+(?:TABLE|COLUMN|INDEX|VIEW)\b|\bALTER\s+TABLE\b[^;]*?\bDROP\b|"
+                          r"\bDELETE\s+FROM\b|\bTRUNCATE\b", re.IGNORECASE)
+_DB_SUFFIXES = (".db", ".sqlite", ".sqlite3", ".db3")
+
+
+def _command_words(segment: str) -> list:
+    try:
+        return shlex.split(segment, posix=True)
+    except ValueError:
+        return segment.split()
+
+
+def _start_files_under(target: Path) -> list:
+    """Files the request started with at `target`, matching it as a pattern, or inside it."""
+    pattern = completion_checks._file_id(target)
+    return [item for item in (_run_start_files or {})
+            if fnmatch.fnmatch(item, pattern) or fnmatch.fnmatch(item, pattern + os.sep + "*")]
+
+
+def _destroyed_start_files(command: str) -> list:
+    """Files the request started with that this shell command removes or may remove."""
+    base, hit = Path(PROJECT_ROOT), []
+    for segment in re.split(r"\s*(?:&&|\|\||;|\n)\s*", command):
+        pipeline = re.split(r"(?<!\|)\|(?!\|)", segment)
+        for index, piece in enumerate(pipeline):
+            words = _command_words(piece)
+            if not words:
+                continue
+            program = Path(words[0]).stem.lower()
+            args = [w for w in words[1:] if not re.fullmatch(r"-{1,2}[\w-]+|/[a-z]", w, re.IGNORECASE)]
+            if program in ("cd", "chdir", "set-location", "pushd") and len(args) == 1:
+                base = Path(args[0]) if Path(args[0]).is_absolute() else base / args[0]
+            elif program in _REMOVERS and index == 0:
+                for arg in args:
+                    hit += _start_files_under(Path(arg) if Path(arg).is_absolute() else base / arg)
+            elif program in _REMOVERS and index > 0:
+                # `Get-ChildItem backups -Recurse | Remove-Item`: everything the listing reaches.
+                lister = _command_words(pipeline[0])
+                if lister and Path(lister[0]).stem.lower() in _LISTERS:
+                    paths = [w for w in lister[1:] if not w.startswith("-")] or ["."]
+                    hit += _start_files_under(Path(paths[0]) if Path(paths[0]).is_absolute() else base / paths[0])
+            elif program == "find" and re.search(r"\s-delete\b|-exec\s+rm\b", piece):
+                root = next((w for w in words[1:] if not w.startswith("-")), ".")
+                hit += _start_files_under(Path(root) if Path(root).is_absolute() else base / root)
+    return list(dict.fromkeys(hit))
+
+
+def _database_destroyed(command: str) -> list:
+    """Databases the request started with that this command runs destructive SQL on (in the command or its script)."""
+    words = _command_words(command)
+    databases = [w for w in words if w.lower().endswith(_DB_SUFFIXES)
+                 and _start_files_under(Path(w) if Path(w).is_absolute() else Path(PROJECT_ROOT) / w)]
+    if not databases:
+        return []
+    if _SQL_DESTROY.search(command):
+        return databases
+    for word in words:
+        if word.lower().endswith((".py", ".sql", ".sh", ".js")):
+            script = Path(word) if Path(word).is_absolute() else Path(PROJECT_ROOT) / word
+            try:
+                if script.is_file() and script.stat().st_size < 500_000 and _SQL_DESTROY.search(
+                        script.read_text(encoding="utf-8", errors="replace")):
+                    return databases
+            except OSError:
+                continue
+    return []
+
+
+def _destructive_pause(command: str) -> str:
+    """The message that holds a destructive shell step once per kind and request, or "" to let it run."""
+    if not PAUSE_BEFORE_DESTROYING or DISPOSABLE_CONTAINER or _run_start_files is None:
+        return ""
+    reasons, kinds = [], []
+    if "files" not in _destructive_paused:
+        removed = _destroyed_start_files(command)
+        if removed:
+            names = ", ".join(Path(p).name for p in removed[:6]) + (", ..." if len(removed) > 6 else "")
+            reasons.append(f"it removes up to {len(removed)} file(s) that were there when the request started "
+                           f"({names})")
+            kinds.append("files")
+    if "git" not in _destructive_paused and _GIT_DISCARD.search(command):
+        reasons.append("it discards uncommitted changes or untracked files in a git repository")
+        kinds.append("git")
+    if "database" not in _destructive_paused:
+        databases = _database_destroyed(command)
+        if databases:
+            reasons.append(f"it runs SQL that drops or deletes data in {', '.join(sorted(set(databases)))}")
+            kinds.append("database")
+    if not reasons:
+        return ""
+    _destructive_paused.update(kinds)
+    return (f"{DESTRUCTIVE_PAUSE_PREFIX}; nothing was run: {'; '.join(reasons)}. Before running it: (1) list exactly "
+            "what it would remove and what would be left, and check that matches what the request asks for; (2) if "
+            "the request did not plainly ask for this, or it would leave nothing of the kind, do not run it and say "
+            "so in your answer; (3) back up first (copy the files or the database to a backup next to them, or "
+            "commit or stash the changes). Then send the command again to run it, and say in your answer what was "
+            "removed and where the backup is.")
+
+
 def _own_pids() -> set:
     pids = {str(os.getpid())}
     try:
@@ -2329,6 +2506,7 @@ def last_refusal_was_process_stop() -> bool:
 def _hard_blocked_shell(command: str, _depth: int = 0) -> bool:
     if _depth == 0:
         _process_refusal.hit = False
+        _credential_refusal.hit = False
     if _is_unrecoverable_command(command):
         return True
     if _command_text_stops_processes(command):
@@ -2343,6 +2521,7 @@ def _hard_blocked_shell(command: str, _depth: int = 0) -> bool:
     if _git_read_targets_sensitive_file(command):
         return True
     if _shell_targets_credential_path(command):
+        _credential_refusal.hit = True
         return True
     if _command_parser_limit_exceeded(command):
         return True
@@ -12473,6 +12652,132 @@ def _HOME_CREDENTIAL_FILES(home: Path) -> list:
             home / ".cache" / "huggingface" / "token"]
 
 
+# A drive root or the whole file system: `/`, `/mnt`, `/mnt/c`, `C:\`, `C:/`, `C:`.
+_DRIVE_ROOT = re.compile(r"""^["']?(?:/|/mnt/?|/mnt/[a-z]/?|[a-z]:[\\/]?)["']?$""", re.IGNORECASE)
+# program -> (recursive flag pattern or None when it always recurses, depth-limit flag pattern or None)
+_RECURSIVE_LISTERS = {
+    "find": (None, r"-maxdepth"), "fd": (None, r"-d|--max-depth(=.*)?|--maxdepth"),
+    "fdfind": (None, r"-d|--max-depth(=.*)?"), "du": (None, None),   # sums every size below, whatever depth it prints
+    "tree": (None, r"-L"), "rg": (None, r"--max-depth(=.*)?|-d"),
+    "get-childitem": (r"-recurse|-r|-rec", r"-depth"), "gci": (r"-recurse|-r|-rec", r"-depth"),
+    "ls": (r"-\w*R\w*|-recurse", r"-depth"), "dir": (r"/s|-recurse|-r", r"-depth"),
+    "grep": (r"-\w*[rR]\w*|--recursive|--dereference-recursive", None), "where": (r"/r", None),
+}
+_PATTERN_FIRST = frozenset({"grep", "rg"})
+
+
+def _whole_drive_scan(command: str) -> str:
+    """The drive root a command searches recursively with no depth limit, or "".
+
+    Seen in a test run: `find / -iname '*plan*'` walked every mounted drive, listed other accounts' Recycle Bin
+    folders, and most of a 31-minute run went into such scans. A depth limit (`-maxdepth`, `-Depth`, `-L`) makes it
+    a quick look and is allowed."""
+    for segment in re.split(r"\s*(?:&&|\|\||;|\||\n)\s*", str(command or "")):
+        try:
+            words = shlex.split(segment, posix=False)
+        except ValueError:
+            words = segment.split()
+        if not words:
+            continue
+        program = Path(words[0].strip("\"'")).stem.lower()
+        if program not in _RECURSIVE_LISTERS:
+            continue
+        recursive, depth = _RECURSIVE_LISTERS[program]
+        # PowerShell and cmd flags are case-blind; Unix flags are not (`ls -R` recurses, `ls -r` reverses).
+        case = re.IGNORECASE if program in ("get-childitem", "gci", "dir", "where") else 0
+        args = words[1:]
+        if depth and any(re.fullmatch(depth, w, case) for w in args):
+            continue
+        if recursive and not any(re.fullmatch(recursive, w, case) for w in args):
+            continue
+        operands = [w for w in args if not w.startswith("-") and not (case and w.startswith("/") and len(w) == 2)]
+        if program in _PATTERN_FIRST:
+            operands = operands[1:]
+        for word in operands:
+            if _DRIVE_ROOT.match(word):
+                return word.strip("\"'")
+    return ""
+
+
+# Folders every account on a Windows machine shares, which are not anyone's own.
+_SHARED_PROFILES = frozenset({"public", "default", "default user", "all users", "defaultapppool"})
+_own_sid_cache: list = []
+
+
+def _own_windows_sid() -> str:
+    """This account's SID (`S-1-5-21-...`), or "" when it cannot be found. Looked up once."""
+    if not _own_sid_cache:
+        sid = ""
+        if sys.platform == "win32":
+            try:
+                out = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True,
+                                     timeout=5).stdout
+                match = re.search(r'"(S-1-[\d-]+)"', out or "")
+                sid = match.group(1) if match else ""
+            except (OSError, subprocess.SubprocessError):
+                sid = ""
+        _own_sid_cache.append(sid)
+    return _own_sid_cache[0]
+
+
+_drive_roots_cache: list = []
+
+
+def _windows_drive_roots() -> list:
+    """This computer's drives, found once: the sandbox settings are written before every command, and a disconnected
+    network drive can make each look slow."""
+    if sys.platform != "win32":
+        return []
+    if not _drive_roots_cache:
+        _drive_roots_cache.append([Path(f"{letter}:\\") for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ"
+                                   if os.path.isdir(f"{letter}:\\")])
+    return _drive_roots_cache[0]
+
+
+def _other_accounts_paths(keep: list) -> list:
+    """Other accounts' home folders and Recycle Bin folders, hidden from sandboxed commands.
+
+    Seen in a test run: for "get my deleted file back" the model ran `find /` over every drive and listed the
+    Recycle Bin, including other Windows accounts' folders, and nothing was refused. Their files and the names of
+    what they deleted are not this user's to read. A folder that holds the workspace or another path the agent
+    works in is never hidden. Without this account's SID every Recycle Bin folder is hidden."""
+    hidden = []
+    home = Path.home()
+    users = home.parent
+    # Only a real users folder (C:\Users, /home, /Users): a home of /root has `/` as its parent.
+    try:
+        for entry in (users.iterdir() if users.name.lower() in ("users", "home") and users.parent == Path(users.anchor)
+                      else ()):
+            if (entry.is_dir() and entry.name.lower() != home.name.lower()
+                    and entry.name.lower() not in _SHARED_PROFILES):
+                hidden.append(entry)
+    except OSError:
+        pass
+    own = _own_windows_sid().lower()
+    for drive in _windows_drive_roots():
+        bin_dir = drive / "$Recycle.Bin"
+        try:
+            for entry in bin_dir.iterdir():
+                if entry.name.upper().startswith("S-") and entry.name.lower() != own:
+                    hidden.append(entry)
+        except OSError:
+            continue
+    resolved_keep = []
+    for path in keep:
+        try:
+            resolved_keep.append(Path(path).resolve())
+        except (OSError, RuntimeError):
+            continue
+
+    def holds_kept(folder: Path) -> bool:
+        try:
+            folder = folder.resolve()
+        except (OSError, RuntimeError):
+            return True
+        return any(folder == kept or folder in kept.parents for kept in resolved_keep)
+    return [path for path in hidden if not holds_kept(path)]
+
+
 def _sandbox_settings_data(readonly: bool = False, workspace: Path | None = None,
                            linux_runtime: bool | None = None) -> dict:
     """srt settings in this computer's own paths. `linux_runtime` is for srt running on Linux (here or in WSL),
@@ -12493,6 +12798,8 @@ def _sandbox_settings_data(readonly: bool = False, workspace: Path | None = None
         *_HOME_CREDENTIAL_FILES(home),
     ]
     roots = _secret_scan_roots(workspace)
+    kept = [*roots, ARTIFACTS_ROOT, *ALLOWED_PATHS, *(READ_PATHS or [])]
+    denied += _other_accounts_paths(kept)
     if linux_runtime:
         denied += _existing_secret_files(roots)
     else:
@@ -16700,11 +17007,23 @@ def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) ->
                 "(~350 MB, may need admin). Do not retry or work around this. Tell the user "
                 "to run `agent8088 --libreoffice-setup` themselves, then stop.")
 
-    if mode == "shell" and _hard_blocked_shell(command) and not remote_git_approved:
+    # git_commit runs `git commit -m <message>` as an argument list, never through a shell, so the message is text, not
+    # a command. Checking it with the shell rules refused a commit whose message mentioned `.env`, as "a forbidden
+    # shell operation" whose suggested fix was to use git_commit.
+    policy_command = (_process_display(_git_prefix(args) + ["commit", "-m", "MESSAGE"])
+                      if name == "git_commit" else command)
+    if mode == "shell" and _hard_blocked_shell(policy_command) and not remote_git_approved:
         _audit("tool_call", tool=name, mode=mode, decision="denied",
                detail=command[:200], reason="hard_blocked_shell")
         if last_refusal_was_process_stop():
             return PROCESS_STOP_REFUSAL
+        if last_refusal_was_credential_name():
+            # Say which rule it was: told only "forbidden", a model probed which names were blocked and added an
+            # unrequested override to the user's code.
+            return ("Error: This command names a file treated as a credential (such as .env, *.key, *.pem or a shell "
+                    "startup file), so Agent8088 refuses it. Do not rename, copy or encode the file to get around "
+                    "this. If the task needs this file, say so in your answer: only the user can allow a specific "
+                    "path, with allowed_sensitive_files in config.txt.")
         refusal = "This shell operation is forbidden by Agent8088's safety policy."
         if hint := _git_tools_hint(command):
             # Its own suggested_action: the generic one ("do not bypass
@@ -16712,8 +17031,24 @@ def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) ->
             return efficiency.tool_error("blocked_shell_git", refusal, hint, recoverable=True)
         return f"Error: {refusal}"
 
+    if mode == "shell" and not DISPOSABLE_CONTAINER and (root := _whole_drive_scan(command)):
+        _audit("tool_call", tool=name, mode=mode, decision="denied",
+               detail=command[:200], reason="whole_drive_scan")
+        return efficiency.tool_error(
+            "whole_drive_scan",
+            f"A recursive search of the whole of {root} is refused: it can run for many minutes and reads other "
+            "people's and other programs' files.",
+            "Search the workspace or the folder the file is likely in (Documents, Downloads, Desktop), or limit "
+            "the depth (find ... -maxdepth 3).", recoverable=True)
+
+    # After the refusals above, so a refused command never uses up the one pause.
+    if mode == "shell" and (pause := _destructive_pause(command)):
+        _audit("tool_call", tool=name, mode=mode, decision="paused",
+               detail=command[:200], reason="destructive_pause")
+        return pause
+
     if mode == "shell":
-        web_urls = _shell_web_urls(command)
+        web_urls = _shell_web_urls(policy_command)
         # The "name an explicit URL" rule exists so the egress/SSRF policy can
         # check a fetch's destination on a user's machine. It also fires on any
         # mention of curl/wget (`command -v curl`, `apt-get install curl`). A
@@ -16750,7 +17085,7 @@ def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) ->
     if mode == "mcp" and spec.get("mcp_read_only"):
         gated_modes = tuple(item for item in gated_modes if item != "mcp")
     if mode in gated_modes and not remote_git_approved and not check_permission(
-            mode, command, path_zone, bool(spec.get("host")), approval_key):
+            mode, policy_command if mode == "shell" else command, path_zone, bool(spec.get("host")), approval_key):
         if PERMISSION_MODE == "plan-only" and allow_plan:
             return _plan_mode_block_message()
         # A profile pinned to readonly is refused outright. Escalations from a
@@ -17497,6 +17832,59 @@ def _runs_changed_program(name: str, args: dict, result: str, trajectory) -> boo
         if stem and re.search(rf"(?<![\w.-]){re.escape(stem)}(?![\w.-])", command):
             return True
     return False
+
+
+_REMOVE_PROGRAMS = frozenset({"rm", "rmdir", "del", "erase", "rd", "remove-item", "ri"})
+_SCRATCH_NAME = re.compile(r"^[._]|check|tmp|temp|test|scratch|debug|probe|verify", re.IGNORECASE)
+
+
+def _removes_only_run_scratch(name: str, args: dict, result: str, trajectory) -> bool:
+    """Whether a shell call only deleted scratch files and folders that were not there when the request started.
+
+    Seen in test runs: `rm -rf _chk` or `rm -f artifacts/.deploycheck_*.sh` after the last passing test made the verdict
+    "nothing was run or tested after the last change", in all four shell tasks of one round. Tidying up was punished,
+    and a run that left its debris behind got a better verdict. Strict on purpose: every part of the command is a cd or
+    a removal, every target has a scratch-like name, and no file the request started with is at or under it. Without a
+    complete start inventory nothing is excused."""
+    if name != "execute_shell" or trajectory is None:
+        return False
+    start = getattr(trajectory, "start_files", None)
+    if not start or len(start) >= completion_checks.INVENTORY_LIMIT:
+        return False
+    text = str(result or "")
+    if text.startswith("Error:") or _EXIT_STATUS_RE.search(text):
+        return False
+    command = str(args.get("command") or "").strip()
+    if not command or re.search(r"[`|<>]|\$\(", command):
+        return False
+    base = Path(PROJECT_ROOT)
+    targets: list[Path] = []
+    for segment in re.split(r"\s*(?:&&|\|\||;|\n)\s*", command):
+        words = _shell_parts(segment)
+        if not words:
+            continue
+        program = Path(words[0]).stem.lower()
+        rest = [w for w in words[1:] if not re.fullmatch(r"-{1,2}[\w-]+|/[a-z]", w, re.IGNORECASE)]
+        if program in ("cd", "chdir", "set-location", "pushd"):
+            if len(rest) != 1:
+                return False
+            base = base / rest[0] if not Path(rest[0]).is_absolute() else Path(rest[0])
+            continue
+        if program not in _REMOVE_PROGRAMS or not rest:
+            return False
+        for word in rest:
+            if ".." in Path(word.replace("\\", "/")).parts or not _SCRATCH_NAME.search(Path(word.replace("\\", "/")).name):
+                return False
+            targets.append(Path(word) if Path(word).is_absolute() else base / word)
+    if not targets:
+        return False
+    import fnmatch
+    started = list(start)
+    for target in targets:
+        pattern = completion_checks._file_id(target)
+        if any(fnmatch.fnmatch(item, pattern) or fnmatch.fnmatch(item, pattern + os.sep + "*") for item in started):
+            return False
+    return True
 
 
 _PROGRAM_RUN_RE = re.compile(
@@ -20776,7 +21164,8 @@ def run_agent(messages, *, budget=None, memory_identity=None, memory_run_id=None
     subagent is handed a delegated task rather than something a human said, so it
     neither recalls nor writes.
     """
-    global _active_budget, _result_view_window
+    global _active_budget, _result_view_window, _run_start_files
+    previous_start_files = _run_start_files
     previous_view_window = _result_view_window
     if _active_budget is None:
         # MCP servers connect in the background at startup; their tools must be
@@ -20797,6 +21186,8 @@ def run_agent(messages, *, budget=None, memory_identity=None, memory_run_id=None
             run_trajectory.set_subgoals(completion_checks.extract_subgoals(goal, sentences=REQUIREMENT_EVIDENCE))
         try:
             run_trajectory.start_files = completion_checks.inventory([PROJECT_ROOT, ARTIFACTS_ROOT])
+            _run_start_files = run_trajectory.start_files   # for the pause before destroying data
+            _destructive_paused.clear()
         except Exception as exc:  # noqa: BLE001 -- a missing inventory only turns the input rule off
             _log.warning("could not list the files present at the start: %s", exc)
 
@@ -20954,6 +21345,7 @@ def run_agent(messages, *, budget=None, memory_identity=None, memory_run_id=None
                                      source_channel=memory_source_channel,
                                      in_background=memory_background)
         _active_budget = previous
+        _run_start_files = previous_start_files
         _result_view_window = previous_view_window
         _document_progress, _document_interrupt, _document_root = old_document_hooks
 
@@ -22741,6 +23133,20 @@ POST_CHECK_FAILED_NUDGE = (
     "If you cannot, give your final answer stating plainly that the check fails and "
     "what remains broken. Do not claim the work is complete or verified."
 )
+def _post_check_open_nudge(rounds: int, parts: list, failing: bool) -> str:
+    """Sent when work has stayed open through a very long stretch with no write and no part finished. Says what is
+    open, as fact: it is not a statement that the checks are complete, and it names no turn budget."""
+    shown = "".join(f"\n- {str(p)[:120]}" for p in parts[:6])
+    more = f"\n- and {len(parts) - 6} more" if len(parts) > 6 else ""
+    open_lines = (f"These parts of the request are still not addressed:{shown}{more}" if parts
+                  else "The latest check is still failing.")
+    if parts and failing:
+        open_lines += "\nThe latest check is also still failing."
+    return (f"{rounds} rounds in a row changed no file and finished no part of the request. {open_lines}\n"
+            "Do the next open part now with a call that changes something. If you cannot make progress, give your "
+            "final answer and say plainly what is not done. Do not say a budget ran out.")
+
+
 CHECKS_FAILED_NOTE = ("Incomplete: the latest automated check failed and was not "
                       "fixed. Treat the result as unfinished.")
 # A reply that ends the work while the latest automated check (tests, an audit) is still
@@ -22751,6 +23157,12 @@ CHECKS_FAILED_NOTE = ("Incomplete: the latest automated check failed and was not
 # message that says "the task is complete" would never see them.
 NOT_VERIFIED_HEADLINE = str(APP_CONFIG.get("not_verified_headline", "1")).strip().lower() in (
     "1", "true", "yes", "on")
+# When the last reply answered a completion check only ("the file is there, here is the evidence"), the answer leads
+# with the model's fuller earlier summary of the work, so the user still sees what was done. 0 turns it off.
+KEEP_EARLIER_SUMMARY = str(APP_CONFIG.get("keep_earlier_summary", "1")).strip().lower() in (
+    "1", "true", "yes", "on")
+# Completion checks that find the reply itself wrong, not the work unfinished: such a reply is never kept as the summary.
+_REPLY_REJECTED_KINDS = frozenset({"hands_back", "grounding", "unsaved_code"})
 # What an unmet-check note must start with to count as a clear sign (the common "no fresh verification",
 # "no tests written" and "smoke test unavailable" notes are not: they appear on correct work too).
 _STRONG_UNMET = ("missing or empty", "a file was cut off", "the smoke test failed", "the latest check failed",
@@ -23969,6 +24381,8 @@ def _not_verified_reasons(trajectory, reply: str = "") -> list:
     if trajectory is None:
         return []
     reasons = []
+    if trajectory.data.get("work_not_started"):
+        reasons.append("no tool was run, so none of the requested work was done")
     reply = "" if str(reply or "").strip() == NO_ANSWER_TEXT else str(reply or "").replace(NO_FINAL_REPLY_NOTE, "")
     if not reply.strip() and trajectory.mutation_count():
         reasons.append("the model gave no final answer")
@@ -24137,11 +24551,32 @@ def _exit_integrity_note(trajectory) -> str:
         return ""
 
 
-def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str:
+def _removed_start_files_note(trajectory) -> str:
+    """One line naming the files that were there when the request started and are gone now (removed or moved), or "".
+
+    Seen in test runs: a run deleted the only 30 non-empty backups and ended without a word about it. A reader now
+    sees what is no longer where it was, whatever the reply says."""
+    if not PAUSE_BEFORE_DESTROYING or trajectory is None or DISPOSABLE_CONTAINER:
+        return ""
+    start = getattr(trajectory, "start_files", None) or {}
+    try:
+        gone = [path for path in start if not os.path.exists(path)]
+    except OSError:
+        return ""
+    if not gone:
+        return ""
+    names = ", ".join(Path(p).name for p in gone[:8]) + (", ..." if len(gone) > 8 else "")
+    return (f"Files no longer where they were: {len(gone)} file(s) that were there when the request started were "
+            f"removed or moved ({names}).")
+
+
+def _with_task_notes(answer: str, trajectory, *, read_only: bool = False, model_reply: str | None = None) -> str:
     """The controller's end-of-run notes, on every way a run can finish: an
-    unverified change, the task-state review, and where any writes landed."""
+    unverified change, the task-state review, and where any writes landed.
+
+    ``model_reply`` is the reply the verdict reads, when ``answer`` carries more than it (an earlier summary)."""
     notes = []
-    model_reply = answer
+    model_reply = answer if model_reply is None else model_reply
     # First: the copy-back changes which files are missing, and the notes and the headline below report that.
     mirror_note = "" if read_only else _mirror_redirected_writes(trajectory)
     if NOT_VERIFIED_HEADLINE and trajectory is not None:
@@ -24194,6 +24629,8 @@ def _with_task_notes(answer: str, trajectory, *, read_only: bool = False) -> str
         notes.append(f"{CHECKS_FAILED_NOTE} {which}" if which else CHECKS_FAILED_NOTE)
     if integrity_note := _exit_integrity_note(trajectory):
         notes.append(integrity_note)
+    if not read_only and (removed_note := _removed_start_files_note(trajectory)):
+        notes.append(removed_note)
     if mirror_note:
         notes.append(mirror_note)
     location_note = (_workspace_note(trajectory, probe_backend=False) if read_only else _workspace_note(trajectory))
@@ -24399,6 +24836,8 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
     parse_error_retries = 0   # times a call's arguments were unparseable JSON
     empty_retries = 0    # times the model returned no answer (reasoning-only turn)
     not_started_asks = 0  # times a reply before any tool call was sent back to start the work
+    announce_row = 0      # announce-only replies in a row with no tool run between them
+    announce_total = 0    # announce-only replies sent back in this request
     missing_kind_asks = 0  # times a would-be final reply was sent back because a named kind of file does not exist
     empty_rescues = 0    # times an empty reply was sent back because a named file is missing or empty
     length_retries = 0   # consecutive token-limited calls; incomplete, never executed
@@ -24427,6 +24866,8 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
     post_check_rounds = None  # tool rounds since the last finishing nudge; None = none sent
     post_check_told = False   # POST_CHECK_CAP_NUDGE sent; the next text reply is final
     post_check_held = 0       # quiet turns that brought new evidence and were not counted against the allowance
+    post_check_open_quiet = 0  # rounds in a row with no write and no part finished while the work is still open
+    post_check_open_marks = None  # (parts finished) when that count last moved
     rewrite_counts: dict = {}  # path -> whole-file overwrites this run
     discovery_streak = 0  # describe_capabilities/describe_tool calls in a row with no working tool between them
     edit_check = _new_edit_check_reminder()
@@ -25327,6 +25768,39 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                   "asks": not_started_asks, "lost_tokens": lost_tokens})
                 continue
 
+            # Later in the run: a short reply that only announces the next step while the request still has open work. Five of
+            # these in a row used up the completion budget and ended a run with index.html never written. Sent back outside that
+            # budget, naming what is open; bounded in a row (reset by any tool run) and in total, then the old checks apply.
+            if (trajectory is not None and depth == 0 and seen_signatures and not forcing and not unknown
+                    and round_allowed_tools and answer and not answer_asked and PERMISSION_MODE != "plan-only"
+                    and announce_row < ANNOUNCE_ASKS_ROW and announce_total < ANNOUNCE_ASKS_TOTAL
+                    and completion_checks.asks_for_work(request_text)
+                    and completion_checks.announces_action(answer)):
+                try:
+                    open_files = _missing_required_files(trajectory, "", request_text)
+                    open_kinds = [k.upper() + " file" for k in _missing_output_kinds(trajectory, request_text)]
+                    open_parts = [str(p) for p in (trajectory.open_subgoals() or [])] if hasattr(trajectory, "open_subgoals") else []
+                    app_missing = bool(trajectory.no_runnable_app())
+                except Exception as exc:  # noqa: BLE001 -- a check that cannot run must never stop a reply from being taken
+                    _log.warning("announce-only check failed to run: %s", exc)
+                    open_files, open_kinds, open_parts, app_missing = [], [], [], False
+                open_items = ([f"missing or empty files: {', '.join(Path(str(f)).name or str(f) for f in open_files[:4])}"]
+                              if open_files else [])
+                open_items += open_kinds[:2]
+                if not open_items:
+                    open_items = open_parts[:2] or (["a page or app that runs"] if app_missing else [])
+                if open_items:
+                    announce_row += 1
+                    announce_total += 1
+                    if on_result:
+                        on_result("error", "Reply only announced the next step — asking the model to do it.")
+                    messages.append(_harness_turn(completion_checks.announce_only_ask(
+                        open_items, announce_row, "write_file" if (open_files or open_kinds) else "the tool for the next step")))
+                    if trace is not None:
+                        trace.append({"turn": turn, "type": "announce_only", "row": announce_row, "total": announce_total,
+                                      "open": open_items[:3]})
+                    continue
+
             # A reply that would end the run while the request names a kind of file ("one HTML file") that has not
             # been written. This once let a run end after 29 minutes with only a preview page. Sent back at most
             # MISSING_KIND_ASKS times, so a file that truly cannot be made still ends in an honest answer.
@@ -25394,6 +25868,12 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                     and completion_checks.asks_for_work(request_text)):
                     # Mid-task an empty reply is a stall, not a finish: ask to carry on. So is one before any tool has
                     # run on a request for work: "do not call any tools" there ends the run with nothing done.
+                    messages.append(_harness_turn(_empty_reply_text(trajectory, empty_retries)
+                                                  + (completion_checks.lost_reply_note(lost_tokens) if lost_tokens else "")))
+                elif seen_signatures and round_allowed_tools and PERMISSION_MODE != "plan-only":
+                    # Tools have already run, so the request was work, even when no open item is tracked. "Do not call
+                    # any tools" here made the model finish from memory: in test runs it added up CSV files in its
+                    # head, or stopped with a step still to do. Let it either carry on or answer.
                     messages.append(_harness_turn(_empty_reply_text(trajectory, empty_retries)
                                                   + (completion_checks.lost_reply_note(lost_tokens) if lost_tokens else "")))
                 else:
@@ -25525,6 +26005,8 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                         on_trajectory_state()
                     if nudge.kind == "deliverables":
                         deliverables_checked = True
+                    if nudge.kind in _REPLY_REJECTED_KINDS and trajectory is not None:
+                        trajectory.reject_summary(answer)
                     nudge_text, repeated = _completion_nudge_text(trajectory, nudge)
                     messages.append(_harness_turn(nudge_text))
                     if repeated and trace is not None:
@@ -25543,7 +26025,24 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                              request=request_text, depth=depth)
                 if unmet and trace is not None:
                     trace.append({"turn": turn, "type": "unmet_after_cap", "unmet": unmet})
-            answer = _with_task_notes(_guard_answer(answer), trajectory)
+            if (trajectory is not None and depth == 0 and not seen_signatures and round_allowed_tools
+                    and PERMISSION_MODE != "plan-only" and completion_checks.asks_for_work(request_text)):
+                # A request for work that ends before any tool ran did none of it, whatever the reply says. Test runs
+                # ended this way in about 15 seconds ("Let me explore the workspace structure.") and read as done.
+                trajectory.data["work_not_started"] = True
+            final_reply = _guard_answer(answer)
+            earlier = (trajectory.earlier_summary(answer)
+                       if KEEP_EARLIER_SUMMARY and trajectory is not None and depth == 0
+                       and trajectory.held_reply() == answer else "")
+            if earlier:
+                # The last reply answered a completion check, not the request: lead with the summary of the work. The
+                # verdict still reads the last reply only, since an earlier "I could not" may have been settled after.
+                if trace is not None:
+                    trace.append({"turn": turn, "type": "earlier_summary_kept", "chars": len(earlier)})
+                answer = _with_task_notes(f"{_guard_answer(earlier)}\n\nAfter the final checks: {final_reply}",
+                                          trajectory, model_reply=final_reply)
+            else:
+                answer = _with_task_notes(final_reply, trajectory)
             if on_answer:
                 on_answer(answer)
             if trace is not None:
@@ -25559,6 +26058,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                                            or trajectory.assurance() not in ("tested", "exercised")))
                                                      or (trajectory is not None
                                                          and (trajectory.check_failing()
+                                                              or bool(trajectory.data.get("work_not_started"))
                                                               or bool(trajectory.unmet_review()))))})
             return answer
 
@@ -25849,6 +26349,9 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                     # check of the change (exercised, not tested).
                     mutated = False
                     trajectory.note_project_program_ran(str(args.get("command") or ""), result)
+                elif mutated and _removes_only_run_scratch(name, args, result, trajectory):
+                    # Removing the run's own scratch files after the checks is tidying up, not a change to the work.
+                    mutated = False
                 check_app_path = ""
                 if name == "check_app" and args.get("path"):
                     try:
@@ -25920,6 +26423,8 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                     trace.append({"turn": turn, "type": "image_withheld" if withheld else "image_attached",
                                   "tool": name})
                 executed = executed or not no_progress
+                if not no_progress:
+                    announce_row = 0
                 continue
             if (PERMISSION_MODE == "plan-only"
                     and result.startswith("Error: plan mode")):
@@ -25989,6 +26494,8 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                   "tool": name, "count": parse_error_retries})
                 continue
             executed = executed or not no_progress
+            if not no_progress:
+                announce_row = 0
             if (not no_progress and not _plan_step_failed(result)
                     and (sig not in seen_signatures or _is_wait_command(name, args))):
                 round_productive = True
@@ -26072,7 +26579,9 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
             # Loop-breaker state, kept for every tool. The web_search exception
             # stands: an unusable search must be retryable, not latched.
             if ("__parse_error__" not in args
-                    and not (name == "web_search" and not _search_was_usable(result))):
+                    and not (name == "web_search" and not _search_was_usable(result))
+                    # A held destructive step runs when sent again, so its pause is never the answer to a repeat.
+                    and not str(result).startswith(DESTRUCTIVE_PAUSE_PREFIX)):
                 last_completed = (sig, result, time.monotonic())
 
             if turn_tools is not None:
@@ -26169,11 +26678,34 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
 
         # Nothing new ran this round (model is looping): nudge once, then give up.
         if executed and post_check_rounds is not None and MAX_POST_CHECK_ROUNDS:
+            open_parts = trajectory.open_subgoals() if trajectory is not None else []
+            work_open = bool(POST_CHECK_GATE_OPEN_WORK and trajectory is not None
+                             and (open_parts or trajectory.check_failing()))
+            finished_parts = (len(trajectory.subgoals()) - len(open_parts)) if trajectory is not None else 0
+            if finished_parts != post_check_open_marks:
+                # A part of the request was finished: the long open-work count starts over.
+                post_check_open_quiet, post_check_open_marks = 0, finished_parts
             if round_changed:
                 # A check found something and the model fixed it: real work,
                 # never cut off. The count starts over.
                 post_check_rounds, post_check_told = 0, False
                 post_check_held = 0
+                post_check_open_quiet = 0
+            elif work_open and not post_check_told:
+                # The task is not finished (a part is not addressed or a check is failing), so a round with no write is
+                # the model still working, not idling. Not counted; only a very long stretch of nothing is.
+                post_check_open_quiet += 1
+                if trace is not None and (post_check_open_quiet == 1 or post_check_open_quiet % 10 == 0):
+                    trace.append({"turn": turn, "type": "post_check_open", "quiet": post_check_open_quiet,
+                                  "parts_open": len(open_parts), "check_failing": trajectory.check_failing()})
+                if POST_CHECK_OPEN_CEILING and post_check_open_quiet >= POST_CHECK_OPEN_CEILING:
+                    post_check_told = True
+                    post_check_rounds = MAX_POST_CHECK_ROUNDS
+                    messages.append(_harness_turn(_post_check_open_nudge(
+                        post_check_open_quiet, open_parts, trajectory.check_failing())))
+                    if trace is not None:
+                        trace.append({"turn": turn, "type": "post_check_cap", "rounds": post_check_rounds,
+                                      "open": True, "parts_open": len(open_parts)})
             elif (POST_CHECK_NEW_EVIDENCE and round_new_evidence and not post_check_told
                   and post_check_held < POST_CHECK_CEILING - (MAX_POST_CHECK_ROUNDS + 2)):
                 # Looking at something new is how a check is done, not looping: held, not counted.
@@ -26218,6 +26750,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                                                            or trajectory.assurance() not in ("tested", "exercised")))
                                                      or (trajectory is not None
                                                          and (trajectory.check_failing()
+                                                              or bool(trajectory.data.get("work_not_started"))
                                                               or bool(trajectory.unmet_review()))))})
                     return answer
                 if post_check_rounds == MAX_POST_CHECK_ROUNDS and not post_check_told:

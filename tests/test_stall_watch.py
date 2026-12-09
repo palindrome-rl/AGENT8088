@@ -142,7 +142,8 @@ def test_empty_replies_spread_over_a_run_each_get_their_one_retry(eng, monkeypat
     script = Script(eng, monkeypatch, replies, tool=failing_then_ok(["ok"] * 3))
     answer = eng.run_agent([{"role": "user", "content": "do the work"}], max_turns=40,
                            tools_def=[], allowed_tools={"execute_shell"})
-    assert len(script.nudges("You did not provide an answer")) == 3
+    # The first empty reply comes before any tool ran; the later ones come mid-work and may carry on with tools.
+    assert len(script.nudges("You did not provide an answer")) + len(script.nudges("Your last reply was empty")) == 3
     assert answer.startswith("All finished.") and "wasn't able to produce" not in answer
 
 
