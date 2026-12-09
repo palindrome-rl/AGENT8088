@@ -85,3 +85,13 @@ def test_the_verdict_reads_the_last_reply_not_the_summary(eng, monkeypatch):
     script = Script(eng, monkeypatch, [first, "The three biggest risks are churn, pricing and supply."])
     answer = run(eng, "Please:\n1. summarize the sales figures\n2. list the three biggest risks", script)
     assert not answer.startswith("NOT VERIFIED")
+
+
+def test_a_reply_a_check_rejected_is_not_kept():
+    from agent8088.trajectory import TrajectoryState
+    state = TrajectoryState({}, goal="g", message_count=1)
+    wrong = "I have prepared everything for you. Please install Node yourself and run npm start to see the app."
+    state.hold_reply(wrong)
+    state.reject_summary(wrong)
+    state.hold_reply("Done: started it.")
+    assert state.earlier_summary("Done: started it.") == ""

@@ -22787,6 +22787,8 @@ NOT_VERIFIED_HEADLINE = str(APP_CONFIG.get("not_verified_headline", "1")).strip(
 # with the model's fuller earlier summary of the work, so the user still sees what was done. 0 turns it off.
 KEEP_EARLIER_SUMMARY = str(APP_CONFIG.get("keep_earlier_summary", "1")).strip().lower() in (
     "1", "true", "yes", "on")
+# Completion checks that find the reply itself wrong, not the work unfinished: such a reply is never kept as the summary.
+_REPLY_REJECTED_KINDS = frozenset({"hands_back", "grounding", "unsaved_code"})
 # What an unmet-check note must start with to count as a clear sign (the common "no fresh verification",
 # "no tests written" and "smoke test unavailable" notes are not: they appear on correct work too).
 _STRONG_UNMET = ("missing or empty", "a file was cut off", "the smoke test failed", "the latest check failed",
@@ -25600,6 +25602,8 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
                         on_trajectory_state()
                     if nudge.kind == "deliverables":
                         deliverables_checked = True
+                    if nudge.kind in _REPLY_REJECTED_KINDS and trajectory is not None:
+                        trajectory.reject_summary(answer)
                     nudge_text, repeated = _completion_nudge_text(trajectory, nudge)
                     messages.append(_harness_turn(nudge_text))
                     if repeated and trace is not None:

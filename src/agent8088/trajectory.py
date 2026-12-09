@@ -1754,6 +1754,14 @@ class TrajectoryState:
         if str(reply or "").strip() and (summary is None or len(str(reply).strip()) >= len(summary[0].strip())):
             self._summary = (str(reply), self.mutation_count())
 
+    def reject_summary(self, reply: str) -> None:
+        """Forget ``reply`` as the request's summary: a completion check found the reply itself wrong (it handed the
+        work back to the user, made claims nothing checked, or showed code it never saved), so it must not be shown
+        again in front of the final answer."""
+        summary = getattr(self, "_summary", None)
+        if summary is not None and summary[0] == str(reply):
+            self._summary = None
+
     def drop_held_reply(self) -> None:
         self._held = None
         self._held_used = False
