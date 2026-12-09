@@ -14,6 +14,8 @@ from agent8088.completion import RERUN_KINDS, SUBGOAL_PREFIX, item_kind, named_o
 
 VERSION = 2
 MAX_OPERATIONS = 12
+# A final answer that repeats this share of an earlier summary's longer words already covers it (earlier_summary).
+EARLIER_SUMMARY_COVERED = 0.6
 # How many times a request may be asked to look at what it built (once per state of the work).
 MAX_LOOK_ASKS = 2
 MAX_TEXT = 240
@@ -1746,10 +1748,40 @@ class TrajectoryState:
     def hold_reply(self, reply: str) -> None:
         self._held = (reply, self.mutation_count(), self.check_failing())
         self._held_used = False
+        # The fullest reply of this request, kept apart from the latest one: a completion check that sends the model
+        # back often gets a reply about that check only, and the summary of the work was lost with it.
+        summary = getattr(self, "_summary", None)
+        if str(reply or "").strip() and (summary is None or len(str(reply).strip()) >= len(summary[0].strip())):
+            self._summary = (str(reply), self.mutation_count())
 
     def drop_held_reply(self) -> None:
         self._held = None
         self._held_used = False
+        self._summary = None
+
+    def earlier_summary(self, answer: str) -> str:
+        """The fullest earlier reply of this request when the final ``answer`` leaves it out, else "".
+
+        Seen in test runs: the model summarised the work, a check asked about one thing (a missing file, a secrets-scan
+        hit), and its last reply answered only that, so the user never saw what was done. A final answer that already
+        covers most of the summary's words keeps it out, so the summary is not shown twice. When files changed after
+        the summary, it says so."""
+        summary = getattr(self, "_summary", None)
+        if not summary:
+            return ""
+        text, mutations = summary
+        if not text.strip() or text.strip() == str(answer or "").strip():
+            return ""
+        words = set(re.findall(r"[a-z0-9_./-]{5,}", text.lower()))
+        if not words:
+            return ""
+        covered = len(words & set(re.findall(r"[a-z0-9_./-]{5,}", str(answer or "").lower()))) / len(words)
+        if covered >= EARLIER_SUMMARY_COVERED:
+            return ""
+        if mutations != self.mutation_count():
+            return (f"{text.strip()}\n\n(Files changed after this summary. The reply below and the notes describe the "
+                    "final state.)")
+        return text.strip()
 
     def held_reply(self) -> str:
         held = getattr(self, "_held", None)

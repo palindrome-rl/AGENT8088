@@ -8,6 +8,11 @@ All notable changes to Agent8088 are recorded here. The format follows
 
 ### Fixed
 
+- The summary of the work could vanish from the final answer. When a completion check sent the model back (a missing
+  file, a secrets-scan hit, a part of the request), its last reply often answered only that check, and the user never
+  saw what was built or tested. The answer now leads with the model's fuller earlier summary, followed by "After the
+  final checks:" and the last reply, with a note when files changed after the summary. Nothing is added when the last
+  reply already covers the summary. The verdict still reads the last reply only. `keep_earlier_summary=0` turns it off.
 - A run could end with the deliverable never written after the model answered a reminder with a promise instead of a tool
   call ("Now creating the files.", "Workspace confirmed. Now let me fetch the data."). Each such reply used a completion
   follow-up, five in a row used them all, and the run ended as "NOT VERIFIED". The start-of-run check only matched replies
