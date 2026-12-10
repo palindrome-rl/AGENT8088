@@ -2052,6 +2052,23 @@ def _is_local_url(url: str) -> bool:
     return address.is_loopback or address.is_private
 
 
+def _endpoint_is_remote(client) -> bool:
+    """Whether a model client talks to a host outside this machine and its private network.
+
+    A refused connection or a failed DNS lookup means different things at the two kinds of endpoint. On this machine or a
+    private network it means the server is not running, and a backoff ladder only delays the message saying so. For a hosted
+    API (openrouter.ai) it is a passing outage of the network, which the ladder is there to ride out. Unknown, empty or
+    non-http endpoints are not called remote, so they keep failing fast.
+    """
+    url = str(getattr(client, "base_url", "") or "")
+    try:
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.hostname or ""
+    except ValueError:
+        return False
+    return parsed.scheme.lower() in ("http", "https") and bool(host) and not _is_local_url(url)
+
+
 # Output redirections (`2>&1`, `2>nul`, `>/dev/null`, `> out.txt`) say where output goes, not where a request goes. The lexer splits
 # `2>&1` into `2>`, `&` and `1`, which then read as extra targets.
 _REDIRECTION = re.compile(r"""(?<=\s)(?:\d|&)?>{1,2}(?:&\d+|\s*[^\s"'`;&|<>()]+)""")
@@ -4827,9 +4844,11 @@ def _create_completion_with_fallback(messages, tools, *, temperature, system_pro
                         _explain(error, model=active_model).kind == "model_not_found"):
                     break
                 raise
-            if is_unreachable(error):
-                # Connection refused / DNS: the server is not there, and a
-                # backoff ladder only delays the message saying so.
+            if is_unreachable(error) and not _endpoint_is_remote(active_client):
+                # Connection refused / DNS on this machine or a private network:
+                # the server is not there, and a backoff ladder only delays the
+                # message saying so. A hosted API that cannot be reached is a
+                # passing network outage, so that goes through the ladder.
                 break
             retry_after_ms = _extract_retry_after(error)
             if retry_after_ms is not None and retry_after_ms > API_RETRY_MAX_DELAY_MS:

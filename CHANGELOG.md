@@ -26,6 +26,11 @@ All notable changes to Agent8088 are recorded here. The format follows
   while the request names its folder (`pipeline/`) only counted if this session had written it, not an earlier one.
   A `...` stand-in is no longer a required path, and a non-empty file of that name inside a folder the request names
   now counts. A file under a folder the request does not name, or an empty one, is still missing.
+- A dropped connection to a hosted model API ended the run after two or three attempts, with "Can't reach ...". A refused
+  connection or a failed DNS lookup was always treated as "the server is not there" and the backoff ladder was skipped.
+  That is right for a model on this machine or a private network, where it means the server is not running, but for a
+  hosted API (OpenRouter and the like) it is usually a passing network outage. Those errors now use the same backoff
+  ladder as a timeout or a 5xx (`api_max_retries`, about 31 s by default). Local and private addresses still fail fast.
 - An empty reply could end a run with the work undone. Before any tool had run, a request the work-verb list did not
   recognise ("drop the unused columns", "follow RUNBOOK.md", "free up disk space", "email the team") was answered with
   "Reply now with your final answer ... do not call any tools", and the run ended in about 15 seconds. After tools had
