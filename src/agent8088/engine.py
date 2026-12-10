@@ -8681,7 +8681,10 @@ def _browser_test_status(name: str, result: str, status: str) -> str:
     text = _unwrap_untrusted(raw).strip()
     if text.startswith("browser test FAILED"):
         return "failed"
-    if text.startswith("browser test PASSED") and "No expect_* step" not in text.split("\n", 1)[0]:
+    first_line = text.split("\n", 1)[0]
+    if (text.startswith("browser test PASSED") and "No expect_* step" not in first_line
+            and "only checks that something is defined" not in first_line):
+        # A test of nothing but existence probes ran, but it shows the code loaded, not that it works.
         return "passed"
     return status if status not in ("passed", "failed") else "unknown"
 

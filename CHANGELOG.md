@@ -31,6 +31,12 @@ All notable changes to Agent8088 are recorded here. The format follows
   That is right for a model on this machine or a private network, where it means the server is not running, but for a
   hosted API (OpenRouter and the like) it is usually a passing network outage. Those errors now use the same backoff
   ladder as a timeout or a 5xx (`api_max_retries`, about 31 s by default). Local and private addresses still fail fast.
+- A `browser_test` made only of existence probes (`typeof window.app === 'object' && typeof window.app.reset ===
+  'function'`) counted as a passing check of the work, because "PASSED, N expectations met" was read as proof. Such a
+  test passes as soon as the code loads, whatever it does, so it cleared the "changed work has no verification" reminder
+  with nothing seen working. A test whose every expectation is an existence probe now says so in its result and no
+  longer settles verification, so the reminder still applies. A test with even one real check (a click and the text it
+  shows, a value compared, a state flag) is unchanged.
 - An empty reply could end a run with the work undone. Before any tool had run, a request the work-verb list did not
   recognise ("drop the unused columns", "follow RUNBOOK.md", "free up disk space", "email the team") was answered with
   "Reply now with your final answer ... do not call any tools", and the run ended in about 15 seconds. After tools had
