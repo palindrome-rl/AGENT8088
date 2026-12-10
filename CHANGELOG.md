@@ -8,6 +8,12 @@ All notable changes to Agent8088 are recorded here. The format follows
 
 ### Fixed
 
+- A run stopped by the post-check backstop, the turn budget or `/finish` could end on a one-line "Final answer below."
+  with no answer under it, because the last no-tools call was accepted as it came. A reply that is only a lead-in (or
+  empty) now gets one more call, with thinking reduced and the order of the answer spelled out (what is done, what
+  was checked and how, what is not done or broken). If that is a lead-in too, it is not passed off as the answer: the
+  run ends with its usual plain ending and the harness's own notes on files, checks and open parts. The stub is
+  recorded in the trace as `stub_answer`.
 - An empty reply could end a run with the work undone. Before any tool had run, a request the work-verb list did not
   recognise ("drop the unused columns", "follow RUNBOOK.md", "free up disk space", "email the team") was answered with
   "Reply now with your final answer ... do not call any tools", and the run ended in about 15 seconds. After tools had
