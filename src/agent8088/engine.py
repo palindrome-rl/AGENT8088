@@ -23047,23 +23047,41 @@ def _answer_from_context(messages, *, system_prompt, temperature, budget, on_tok
            "Answer now from what you already have: give the result you did "
            "reach and say plainly what is still missing. Do not ask to "
            "continue and do not request another tool.")
-    try:
+
+    def one_call(conversation, **extra):
         response = _create_completion_with_fallback(
-            messages + [{"role": "user", "content": ask}], [],
+            conversation, [],
             temperature=temperature, system_prompt=system_prompt,
-            on_token=on_token, interrupt_check=interrupt_check,
+            interrupt_check=interrupt_check,
             trace=trace, turn=turn, client_override=client,
-            provider_override=provider_name, model_override=model_name,
+            provider_override=provider_name, model_override=model_name, **extra,
         )
+        message = response.choices[0].message
+        if budget is not None:
+            budget.add_usage(response, text=(message.content or ""))
+        return _strip_reasoning(message.content or "").strip()
+
+    asked = messages + [{"role": "user", "content": ask}]
+    try:
+        text = one_call(asked, on_token=on_token)
+        if not completion_checks.is_stub_answer(text):
+            return text
+        # Only a lead-in ("Final answer below.") came back. Ask once more, with thinking reduced and the order
+        # of the answer spelled out; the stub stays in the conversation so the model sees what it just did.
+        if trace is not None:
+            trace.append({"turn": turn, "type": "stub_answer", "content": text[:120]})
+        if text:
+            asked = asked + [{"role": "assistant", "content": text}]
+        text = one_call(asked + [{"role": "user", "content": completion_checks.STUB_RETRY_ASK}],
+                        on_token=None, thinking="length_retry")
     except (AgentInterrupted, TurnBudgetExceeded):
         raise
     except Exception as exc:
         _log.info("final wrap-up round failed: %s", exc)
         return None
-    message = response.choices[0].message
-    if budget is not None:
-        budget.add_usage(response, text=(message.content or ""))
-    return _strip_reasoning(message.content or "").strip() or None
+    # A second stub is not an answer either: None sends the caller to its own plain ending, which carries the
+    # harness's task notes (files, checks, what is open).
+    return None if completion_checks.is_stub_answer(text) else text
 
 
 HOLD_ASK = ("The user has put this session on hold: no tools will run and nothing is executed now. Answer their "
