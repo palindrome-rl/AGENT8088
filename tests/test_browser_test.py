@@ -239,3 +239,60 @@ def test_a_badly_written_step_is_a_recoverable_error(engine):
     assert '"recoverable": true' in result, result
     assert "at most 60000" in result, result
     assert '"code": "invalid_input"' in result, result
+
+
+# --- a test that only asks whether things exist ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("expression", [
+    "typeof window.cubeLab === 'object'",
+    "typeof window.cubeLab === 'object' && typeof window.cubeLab.reset === 'function'",
+    "(typeof game !== 'undefined') && typeof game.start == 'function'",
+    "window.cubeLab !== undefined",
+    "window.cubeLab != null && window.cubeLab.reset !== undefined",
+    'typeof app["run"] === "function"',
+])
+def test_an_existence_probe_is_recognised(expression):
+    assert browser_test.is_presence_probe(expression)
+
+
+@pytest.mark.parametrize("expression", [
+    "game.started",                                   # a state flag: its value is the check
+    "game.score === 1",
+    "document.getElementById('status').textContent === 'Solved'",
+    "typeof game.score === 'number' && game.score > 0",
+    "window.cubeLab.reset(); window.cubeLab.getState().U === 'WWWWWWWWW'",
+    "window.cubeLab.getState().U !== null",           # a call: it runs the code and asks about the result
+    "true", "", "JSON.stringify(a) === '[]'",
+])
+def test_a_check_of_state_is_not_an_existence_probe(expression):
+    assert not browser_test.is_presence_probe(expression)
+
+
+def test_a_test_of_only_existence_probes_says_it_proves_little(site, chromium):
+    report = _run(site, chromium, [{"expect_js": "typeof localStorage === 'object'"},
+                                   {"expect_js": "document !== null"}])
+    assert report.passed and report.checks == 2 and report.presence_checks == 2
+    assert browser_test.SHALLOW_NOTE in report.text()
+
+
+def test_one_real_check_among_probes_makes_it_a_real_test(site, chromium):
+    report = _run(site, chromium, [{"expect_js": "typeof localStorage === 'object'"}, {"click": "#add"},
+                                   {"expect_text": "1", "selector": "#count"}])
+    assert report.passed and report.checks == 2 and report.presence_checks == 1
+    assert browser_test.SHALLOW_NOTE not in report.text()
+
+
+def test_a_test_with_no_checks_keeps_its_own_note(site, chromium):
+    text = _run(site, chromium, [{"click": "#add"}]).text()
+    assert "No expect_* step" in text and browser_test.SHALLOW_NOTE not in text
+
+
+def test_an_existence_only_pass_is_not_evidence_that_the_work_runs(engine):
+    shallow = engine._wrap_untrusted(
+        f"browser test PASSED: 2 step(s) on x, 2 expectation(s) met. ({browser_test.SHALLOW_NOTE})", "browser test")
+    real = engine._wrap_untrusted("browser test PASSED: 3 step(s) on x, 2 expectation(s) met.", "browser test")
+    assert engine._browser_test_status("browser_test", shallow, "passed") == "unknown"
+    assert engine._browser_test_status("browser_test", real, "passed") == "passed"
+    failed = engine._wrap_untrusted("browser test FAILED at step 2 (expect_js): x", "browser test")
+    assert engine._browser_test_status("browser_test", failed, "failed") == "failed"

@@ -56,6 +56,7 @@ service the call names, and refuses any other address before this runs.
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 import urllib.parse
@@ -110,6 +111,7 @@ class Report:
     screenshot: str = ""
     error: str = ""          # the test could not run (no browser, bad steps): not a result about the app
     checks: int = 0          # expectation steps that ran
+    presence_checks: int = 0   # of those, expect_js steps that only ask whether something is defined
     shots: list = field(default_factory=list)   # Shot: screenshot / inspect images, in order
     shots_dropped: int = 0   # captures past MAX_SHOTS (saved, not attached)
 
@@ -126,6 +128,8 @@ class Report:
                     f"{self.checks} expectation(s) met.")
             if not self.checks:
                 head += " (No expect_* step: this shows the steps ran, not that the page showed the right thing.)"
+            elif self.presence_checks == self.checks:
+                head += f" ({SHALLOW_NOTE})"
         elif failed is not None:
             head = f"browser test FAILED at step {failed.index + 1} ({failed.action}): {failed.detail}"
         else:
@@ -150,6 +154,25 @@ class Report:
         if self.screenshot:
             lines.append(f"screenshot of the last state: {self.screenshot}")
         return "\n".join(lines)
+
+
+SHALLOW_NOTE = ("Every expectation only checks that something is defined: this shows the code loaded, not that it "
+                "works. Use the page (click, press, type) and check what it shows or what its state became.")
+# One part of an expression that only asks whether a name exists: `typeof x === 'function'`, `x !== undefined`.
+_NAME = r"[\w$]+(?:\.[\w$]+|\[(?:'[^'\"]*'|\"[^'\"]*\")\])*"
+_PRESENCE_PART = re.compile(
+    rf"^\(*\s*(?:typeof\s+{_NAME}\s*(?:===|==|!==|!=)\s*(?:'\w+'|\"\w+\")|{_NAME}\s*(?:!==|!=)\s*(?:undefined|null))\s*\)*$")
+
+
+def is_presence_probe(expression: str) -> bool:
+    """An expect_js expression that only asks whether names are defined (`typeof window.app === 'object' && ...`).
+
+    It passes as soon as the code loads, whatever it does, so a test made only of these shows nothing about the page
+    working. Narrow on purpose: a state flag (`game.started`), a comparison of a value, or any call is a real check."""
+    text = (expression or "").strip()
+    if not text or ";" in text or "," in text:
+        return False
+    return all(_PRESENCE_PART.match(part.strip()) for part in text.split("&&"))
 
 
 def parse_steps(steps) -> list[dict]:
@@ -364,6 +387,8 @@ def _worker(url, steps, executable, screenshot_dir, step_timeout, total_timeout,
                 report.steps.append(result)
                 if step["_action"] in _CHECKS:
                     report.checks += 1
+                    if step["_action"] == "expect_js" and is_presence_probe(str(step.get("expect_js") or "")):
+                        report.presence_checks += 1
                 if not result.ok:
                     break
             if screenshot_dir is not None:
