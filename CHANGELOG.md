@@ -20,6 +20,12 @@ All notable changes to Agent8088 are recorded here. The format follows
   was checked and how, what is not done or broken). If that is a lead-in too, it is not passed off as the answer: the
   run ends with its usual plain ending and the harness's own notes on files, checks and open parts. The stub is
   recorded in the trace as `stub_answer`.
+- In a build spread over several sessions, the completion check called finished work "missing or empty" and sent the
+  model back to prove files it had already made, round after round. A name written as the tail of an address
+  (`.../ne_10m_lakes.zip`) was looked for at the project root, and a file listed by its short name (`01_boundaries.py`)
+  while the request names its folder (`pipeline/`) only counted if this session had written it, not an earlier one.
+  A `...` stand-in is no longer a required path, and a non-empty file of that name inside a folder the request names
+  now counts. A file under a folder the request does not name, or an empty one, is still missing.
 - An empty reply could end a run with the work undone. Before any tool had run, a request the work-verb list did not
   recognise ("drop the unused columns", "follow RUNBOOK.md", "free up disk space", "email the team") was answered with
   "Reply now with your final answer ... do not call any tools", and the run ended in about 15 seconds. After tools had
