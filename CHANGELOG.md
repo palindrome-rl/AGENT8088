@@ -37,6 +37,11 @@ All notable changes to Agent8088 are recorded here. The format follows
   with nothing seen working. A test whose every expectation is an existence probe now says so in its result and no
   longer settles verification, so the reminder still applies. A test with even one real check (a click and the text it
   shows, a value compared, a state flag) is unchanged.
+- `browser_test` failed with "needs the url of a running service" whenever the model left `url` out, even with exactly
+  one service running, and each failure cost a turn. It now tests that one service. With several running it lists their
+  addresses and asks which, and with none it says to start one. A `url` the model gives is never replaced. Malformed
+  `steps` JSON now shows the text around the error, and a list sent as an escaped string inside a string is read
+  instead of rejected.
 - An empty reply could end a run with the work undone. Before any tool had run, a request the work-verb list did not
   recognise ("drop the unused columns", "follow RUNBOOK.md", "free up disk space", "email the team") was answered with
   "Reply now with your final answer ... do not call any tools", and the run ended in about 15 seconds. After tools had

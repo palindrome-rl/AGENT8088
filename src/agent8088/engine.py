@@ -8567,12 +8567,30 @@ def _runs_a_test_runner(command: str) -> bool:
                for part in segments)
 
 
+def _running_service_urls() -> list:
+    """The addresses of the services this session runs now, in start order."""
+    if _services_registry is None:
+        return []
+    return [s.url for s in _services_registry.services.values() if s.handle.alive()]
+
+
+def _sole_service_url() -> str:
+    """The address of the one running service, or "" when none or several run (then the model must say which)."""
+    urls = _running_service_urls()
+    return urls[0] if len(urls) == 1 else ""
+
+
 def _browser_test_target_error(url: str) -> str:
     """Why browser_test may not open `url`, or "". It reaches only a service this session started and still runs:
     http on 127.0.0.1 (or localhost) at that service's host port."""
     parts = urllib.parse.urlsplit(url or "")
     if not url:
-        return "Error: browser_test needs the url of a running service (service_start gives it)."
+        running = _running_service_urls()
+        if running:
+            return ("Error: browser_test needs the url of the service to test, and several are running: "
+                    + ", ".join(running) + ". Pass one of them as url.")
+        return ("Error: browser_test needs the url of a running service, and none is running. "
+                "Start the app with service_start, which gives the address.")
     host = (parts.hostname or "").lower()
     try:
         port = parts.port
@@ -16979,6 +16997,11 @@ def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) ->
         command = str(args.get("action") or "list").strip().lower()
     elif mode == "browser" and name == "browser_test":
         command = str(args.get("url") or "").strip()
+        if not command:
+            # One service running: that is the page under test, whatever the model left out.
+            command = _sole_service_url()
+            if command:
+                args["url"] = command
         blocked = _browser_test_target_error(command)
         if blocked:
             _audit("tool_call", tool=name, mode=mode, decision="denied", detail=command[:200],

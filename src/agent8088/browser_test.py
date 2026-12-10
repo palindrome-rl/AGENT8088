@@ -175,13 +175,29 @@ def is_presence_probe(expression: str) -> bool:
     return all(_PRESENCE_PART.match(part.strip()) for part in text.split("&&"))
 
 
+def _json_error_spot(text: str, exc: ValueError) -> str:
+    """The text around the character a JSON error points at, so the model sees what to rewrite (or "")."""
+    pos = getattr(exc, "pos", None)
+    if not isinstance(pos, int) or not 0 <= pos <= len(text):
+        return ""
+    before, after = text[max(0, pos - 30):pos], text[pos:pos + 30]
+    return f". The problem is at: ...{before}<<HERE>>{after}..."
+
+
 def parse_steps(steps) -> list[dict]:
     """The steps as a list of one-action dicts. Raises ValueError with a sentence for the model."""
     if isinstance(steps, str):
         try:
             steps = json.loads(steps)
         except ValueError as exc:
-            raise ValueError(f"steps must be a JSON list of objects: {exc}") from None
+            raise ValueError(f"steps must be a JSON list of objects: {exc}{_json_error_spot(text=steps, exc=exc)}") from None
+        if isinstance(steps, str):
+            # A list sent as a string inside a string (escaped quotes): read it once more.
+            try:
+                steps = json.loads(steps)
+            except ValueError:
+                raise ValueError("steps must be a JSON list of objects, not a quoted string; "
+                                 'for example [{"click": "#start"}, {"expect_text": "Done"}]') from None
     if not isinstance(steps, list) or not steps:
         raise ValueError('steps must be a non-empty JSON list, for example [{"click": "#start"}, {"expect_text": "Done"}]')
     if len(steps) > MAX_STEPS:
