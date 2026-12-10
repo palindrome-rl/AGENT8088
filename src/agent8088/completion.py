@@ -501,6 +501,12 @@ def _is_optional_file(sentence: str, path_start: int, cue_start: int) -> bool:
     return bool(_OFFERED_AS_CHOICE.search(sentence[max(0, cue_start - 40):cue_start]))
 
 
+def _elided_path(path: str) -> bool:
+    """A path with a `...` stand-in for its folders (`.../ne_10m_lakes.zip`): the real location is not known from
+    the request, so no single file can be called missing. `./` and `../` are real folders and stay."""
+    return any(len(part) > 2 and not part.strip(".") for part in re.split(r"[\\/]", path))
+
+
 def named_output_paths(request: str) -> list[str]:
     """Paths the request asks to be created, in the order they are named.
 
@@ -527,6 +533,8 @@ def named_output_paths(request: str) -> list[str]:
             if _not_a_deliverable(sentence, match.start(), match.end(), cues[-1].end()):
                 continue
             path = match.group(1).rstrip(".")
+            if _elided_path(path):
+                continue
             if path not in found:
                 found.append(path)
     # The bare name of a file the request also places under a stand-in folder lives in that folder, not at the top.
@@ -779,6 +787,19 @@ def _written_in_named_folder(path: str, request: str, candidates: Iterable[str],
     return False
 
 
+def _present_in_named_folder(path: str, request: str, roots: Iterable[Path]) -> bool:
+    """The request names `path` (01_boundaries.py) by its short name and, elsewhere, the folder it belongs to
+    (pipeline/); a non-empty file of that name is already inside that folder.
+
+    A long project is built over many sessions, and the files an earlier session left in the folder are the files the
+    plan lists: only counting those written in this session called them missing, and sent the model back to prove work
+    it had already done. The folder must be one the request itself names, and the file must have content."""
+    normal = path.replace("\\", "/")
+    if not normal or "/" in normal or normal.startswith(("~", ".")) or Path(path).is_absolute():
+        return False
+    return any(_nonempty_file(Path(root) / folder / normal) for root in roots for folder in _named_folders(request))
+
+
 def _written_under_named_dir(folder: str, request: str, candidates: Iterable[str],
                              roots: Iterable[Path], mirrors: Iterable[Path]) -> bool:
     """A folder the request names (proj/, public/) holds files the run wrote, one level inside the
@@ -828,7 +849,8 @@ def missing_outputs(request: str, reply: str, written: Iterable[str],
     for path in named_output_paths(request):
         satisfied = (any(_nonempty_file(c) for c in _candidates(path, roots))
                      or _landed_copy(path, landed, roots + mirrors)
-                     or _written_in_named_folder(path, request, wrote_at, roots + mirrors))
+                     or _written_in_named_folder(path, request, wrote_at, roots + mirrors)
+                     or _present_in_named_folder(path, request, roots))
         if not satisfied and supplied_input(request, path, _candidates(path, roots + mirrors),
                                             start_files, written, roots + mirrors):
             continue
