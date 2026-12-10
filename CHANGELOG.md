@@ -8,6 +8,12 @@ All notable changes to Agent8088 are recorded here. The format follows
 
 ### Fixed
 
+- The page check reported "clicking the first control changed nothing on the page" for every page that draws with WebGL
+  (games, maps, 3D viewers), even when the click visibly changed the scene. It compared `toDataURL()` readbacks, and a
+  WebGL canvas reads back blank unless the page keeps its drawing buffer, so the page looked identical before and after.
+  Those false failures also kept the post-check loop open until its cap ended the run. The check now compares a
+  screenshot of each visible canvas as well. A canvas that cannot be captured is reported as "not verified", never as
+  "changed nothing", and a button that really does nothing still fails.
 - An empty reply could end a run with the work undone. Before any tool had run, a request the work-verb list did not
   recognise ("drop the unused columns", "follow RUNBOOK.md", "free up disk space", "email the team") was answered with
   "Reply now with your final answer ... do not call any tools", and the run ended in about 15 seconds. After tools had
