@@ -577,13 +577,16 @@ def _fork_name(name):
     raise OSError(f"no free session name for a copy of {name!r}")
 
 
-def write_session_checked(session, name, build):
+def write_session_checked(session, name, build, read=None, write=None):
     """Save `session` as `name` unless another program saved it since this one
     loaded or last wrote it; then save it as a fork. `build(previous)` makes the
     file's JSON from the file's current content (None for a fork, which is a
-    new chat with its own id). Returns the name written."""
+    new chat with its own id). `read`/`write` default to this module's file
+    reader and writer; the web server passes its own. Returns the name written."""
+    read = read or _read_session_file
+    save_session_file = write or globals()["save_session_file"]
     path = _session_path(name)
-    previous = _read_session_file(path)
+    previous = read(path)
     current = _file_revision(previous)
     known = _known_revision(session, name)
     if known is not None and current > known:
