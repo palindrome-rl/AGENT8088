@@ -89,6 +89,77 @@ def test_connection_refused_fails_fast(engine, monkeypatch, quick):
     assert len(calls) == 1 and quick == []
 
 
+def _endpoint(url):
+    """A stand-in for an SDK client; the retry layer only reads its base_url."""
+    return type("Client", (), {"base_url": url})()
+
+
+def test_a_dropped_connection_to_a_hosted_api_is_retried(engine, monkeypatch, quick):
+    # A refused connection or a DNS failure to a hosted API is a passing network outage, not a missing server.
+    calls = []
+
+    def fake(*a, **kw):
+        calls.append(1)
+        if len(calls) < 3:
+            raise _refused()
+        return _response("back")
+
+    notes = []
+    monkeypatch.setattr(engine, "create_completion", fake)
+    result = _call(engine, client_override=_endpoint("https://openrouter.ai/api/v1"), on_retry=notes.append)
+    assert result.choices[0].message.content == "back"
+    assert len(calls) == 3 and len(notes) == 2
+    assert notes[0].endswith("attempt 2/4")
+
+
+def test_a_hosted_api_that_stays_unreachable_gives_up_after_the_retries(engine, monkeypatch, quick):
+    calls = []
+
+    def fake(*a, **kw):
+        calls.append(1)
+        raise _refused()
+
+    monkeypatch.setattr(engine, "create_completion", fake)
+    with pytest.raises(openai.APIConnectionError):
+        _call(engine, client_override=_endpoint("https://openrouter.ai/api/v1"))
+    assert len(calls) == 1 + engine.API_MAX_RETRIES   # bounded, not endless
+    assert len(quick) >= engine.API_MAX_RETRIES       # it waited between attempts
+
+
+@pytest.mark.parametrize("url", [
+    "http://localhost:11434/v1", "http://127.0.0.1:8000/v1", "http://[::1]:8000/v1",
+    "http://192.168.1.20:8000/v1", "http://10.0.0.5/v1", "http://model.localhost:8000/v1",
+])
+def test_a_refused_connection_to_a_local_or_private_server_still_fails_fast(engine, monkeypatch, quick, url):
+    calls = []
+
+    def fake(*a, **kw):
+        calls.append(1)
+        raise _refused()
+
+    monkeypatch.setattr(engine, "create_completion", fake)
+    with pytest.raises(openai.APIConnectionError):
+        _call(engine, client_override=_endpoint(url))
+    assert len(calls) == 1 and quick == []
+
+
+def test_an_unknown_endpoint_keeps_the_fail_fast_behaviour(engine):
+    assert engine._endpoint_is_remote(object()) is False
+    assert engine._endpoint_is_remote(_endpoint("")) is False
+    assert engine._endpoint_is_remote(_endpoint(None)) is False
+    assert engine._endpoint_is_remote(_endpoint("unix:///var/run/model.sock")) is False
+
+
+def test_only_hosts_outside_this_machine_and_its_private_network_are_remote(engine):
+    assert engine._endpoint_is_remote(_endpoint("https://openrouter.ai/api/v1")) is True
+    assert engine._endpoint_is_remote(_endpoint("https://api.example.com:8443/v1")) is True
+    assert engine._endpoint_is_remote(_endpoint("http://8.8.8.8:8000/v1")) is True
+    assert engine._endpoint_is_remote(_endpoint("http://localhost:11434/v1")) is False
+    assert engine._endpoint_is_remote(_endpoint("http://192.168.0.2/v1")) is False
+    # A name that merely starts with a local one is not local.
+    assert engine._endpoint_is_remote(_endpoint("https://localhost.example.com/v1")) is True
+
+
 def test_retry_after_zero_means_go_now(engine):
     assert engine._retry_delay(1, retry_after_ms=0) == 0.0
 

@@ -239,3 +239,124 @@ def test_a_badly_written_step_is_a_recoverable_error(engine):
     assert '"recoverable": true' in result, result
     assert "at most 60000" in result, result
     assert '"code": "invalid_input"' in result, result
+
+
+# --- a test that only asks whether things exist ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("expression", [
+    "typeof window.cubeLab === 'object'",
+    "typeof window.cubeLab === 'object' && typeof window.cubeLab.reset === 'function'",
+    "(typeof game !== 'undefined') && typeof game.start == 'function'",
+    "window.cubeLab !== undefined",
+    "window.cubeLab != null && window.cubeLab.reset !== undefined",
+    'typeof app["run"] === "function"',
+])
+def test_an_existence_probe_is_recognised(expression):
+    assert browser_test.is_presence_probe(expression)
+
+
+@pytest.mark.parametrize("expression", [
+    "game.started",                                   # a state flag: its value is the check
+    "game.score === 1",
+    "document.getElementById('status').textContent === 'Solved'",
+    "typeof game.score === 'number' && game.score > 0",
+    "window.cubeLab.reset(); window.cubeLab.getState().U === 'WWWWWWWWW'",
+    "window.cubeLab.getState().U !== null",           # a call: it runs the code and asks about the result
+    "true", "", "JSON.stringify(a) === '[]'",
+])
+def test_a_check_of_state_is_not_an_existence_probe(expression):
+    assert not browser_test.is_presence_probe(expression)
+
+
+def test_a_test_of_only_existence_probes_says_it_proves_little(site, chromium):
+    report = _run(site, chromium, [{"expect_js": "typeof localStorage === 'object'"},
+                                   {"expect_js": "document !== null"}])
+    assert report.passed and report.checks == 2 and report.presence_checks == 2
+    assert browser_test.SHALLOW_NOTE in report.text()
+
+
+def test_one_real_check_among_probes_makes_it_a_real_test(site, chromium):
+    report = _run(site, chromium, [{"expect_js": "typeof localStorage === 'object'"}, {"click": "#add"},
+                                   {"expect_text": "1", "selector": "#count"}])
+    assert report.passed and report.checks == 2 and report.presence_checks == 1
+    assert browser_test.SHALLOW_NOTE not in report.text()
+
+
+def test_a_test_with_no_checks_keeps_its_own_note(site, chromium):
+    text = _run(site, chromium, [{"click": "#add"}]).text()
+    assert "No expect_* step" in text and browser_test.SHALLOW_NOTE not in text
+
+
+def test_an_existence_only_pass_is_not_evidence_that_the_work_runs(engine):
+    shallow = engine._wrap_untrusted(
+        f"browser test PASSED: 2 step(s) on x, 2 expectation(s) met. ({browser_test.SHALLOW_NOTE})", "browser test")
+    real = engine._wrap_untrusted("browser test PASSED: 3 step(s) on x, 2 expectation(s) met.", "browser test")
+    assert engine._browser_test_status("browser_test", shallow, "passed") == "unknown"
+    assert engine._browser_test_status("browser_test", real, "passed") == "passed"
+    failed = engine._wrap_untrusted("browser test FAILED at step 2 (expect_js): x", "browser test")
+    assert engine._browser_test_status("browser_test", failed, "failed") == "failed"
+
+
+# --- friction the model hit in long runs ---------------------------------------------------------------------------
+
+
+def _service(registry, name, port, alive=True):
+    from agent8088 import services
+    registry.services[name] = services.Service(
+        name, "x", "main", port, "native", Path("log"),
+        services.Handle(stop=lambda: None, alive=lambda: alive, host_port=port))
+
+
+def test_an_omitted_url_defaults_to_the_one_running_service(engine, registry, monkeypatch):
+    _service(registry, "web", 5555)
+    seen = {}
+    monkeypatch.setattr(engine, "_exec_browser_test", lambda args: seen.update(args) or "ran")
+    out = engine.run_tool("browser_test", {"steps": '[{"expect_text": "x"}]'})
+    assert out == "ran" and seen["url"] == "http://127.0.0.1:5555/"
+
+
+def test_a_service_that_has_ended_does_not_count_as_the_one_running(engine, registry):
+    _service(registry, "old", 5554, alive=False)
+    _service(registry, "web", 5555)
+    assert engine._sole_service_url() == "http://127.0.0.1:5555/"
+
+
+def test_with_several_services_the_url_must_be_named_and_they_are_listed(engine, registry, monkeypatch):
+    _service(registry, "web", 5555)
+    _service(registry, "api", 5556)
+    monkeypatch.setattr(engine, "_exec_browser_test", lambda args: pytest.fail("must not guess between services"))
+    out = engine.run_tool("browser_test", {"steps": '[{"expect_text": "x"}]'})
+    assert out.startswith("Error:") and "http://127.0.0.1:5555/" in out and "http://127.0.0.1:5556/" in out
+
+
+def test_with_no_service_running_it_says_to_start_one(engine, registry, monkeypatch):
+    monkeypatch.setattr(engine, "_exec_browser_test", lambda args: pytest.fail("nothing to test"))
+    out = engine.run_tool("browser_test", {"steps": '[{"expect_text": "x"}]'})
+    assert "none is running" in out and "service_start" in out
+
+
+def test_a_url_the_model_gives_is_never_replaced(engine, registry, monkeypatch):
+    _service(registry, "web", 5555)
+    monkeypatch.setattr(engine, "_exec_browser_test", lambda args: pytest.fail("the other port is not running"))
+    out = engine.run_tool("browser_test", {"url": "http://127.0.0.1:9/", "steps": '[{"expect_text": "x"}]'})
+    assert out.startswith("Error: nothing this session started")
+
+
+def test_malformed_steps_json_shows_where_it_broke():
+    text = '[{"click": "#start"}, {"expect_text": "Done" "extra": 1}]'
+    with pytest.raises(ValueError) as caught:
+        browser_test.parse_steps(text)
+    message = str(caught.value)
+    assert "<<HERE>>" in message and '"Done"' in message
+
+
+def test_steps_sent_as_a_string_inside_a_string_are_read(engine=None):
+    inner = '[{"click": "#start"}, {"expect_text": "Done"}]'
+    parsed = browser_test.parse_steps(json.dumps(inner))
+    assert [step["_action"] for step in parsed] == ["click", "expect_text"]
+
+
+def test_a_quoted_string_that_is_not_a_list_is_explained():
+    with pytest.raises(ValueError, match="not a quoted string"):
+        browser_test.parse_steps(json.dumps("click the start button"))
