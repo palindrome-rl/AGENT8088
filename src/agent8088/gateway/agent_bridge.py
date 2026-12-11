@@ -78,6 +78,8 @@ def run_turn(session_key: str, user_text: str, session_store: SessionStore,
         temperature=float(A.APP_CONFIG.get("temperature", "0.8")),
         memory_source_channel=f"gateway:{platform}" if platform else "gateway",
         memory_identity=memory_identity,
+        # Each chat keeps its own tool results (last output, stored outputs).
+        session_key=f"gateway:{session_key}",
         system_prompt=build_system_prompt(platform=platform, chat_type=chat_type),
         tools_def=A.build_tools_def(A.TOOL_SPECS),
         allowed_tools=set(A.TOOL_SPECS),
