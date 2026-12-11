@@ -8,6 +8,13 @@ All notable changes to Agent8088 are recorded here. The format follows
 
 ### Fixed
 
+- A chat could read another chat's tool results. The last tool output, the stored outputs behind `last_output ref=...`
+  and the last write's diff were kept once for the whole process, so a new web chat, or the CLI after `/new`,
+  `/resume` or `/reset`, could call `last_output` and get the previous chat's output, and was offered its stored refs.
+  These are now kept per chat: each turn names its chat (web chat id, CLI chat, gateway chat or task) and the engine
+  switches to that chat's results. Unnamed web chats also shared one upload folder, which is the run's document root,
+  so one could open another's uploads. Upload folders are now keyed by the chat's id; a named chat that already has
+  uploads under its name keeps that folder.
 - The page check reported "clicking the first control changed nothing on the page" for every page that draws with WebGL
   (games, maps, 3D viewers), even when the click visibly changed the scene. It compared `toDataURL()` readbacks, and a
   WebGL canvas reads back blank unless the page keeps its drawing buffer, so the page looked identical before and after.

@@ -774,6 +774,8 @@ def _run_durable_task(task_id: str) -> None:
         def agent(messages, **kwargs):
             return A.run_agent(
                 messages, temperature=C.S.temperature, memory_capture=False,
+                # A task is a conversation of its own: it never reads a chat's tool results.
+                session_key=f"task:{task_id}",
                 system_prompt=C._session_system_prompt,
                 tools_def=lambda: A.build_tools_def(C._active_tool_specs()),
                 allowed_tools=lambda: set(C._active_tool_specs()), **kwargs,
@@ -1189,6 +1191,11 @@ def _sid(S) -> str:
     return sid
 
 
+def _tool_state_key(S) -> str:
+    """The engine's key for this chat's tool state (see engine.activate_session_state)."""
+    return "web:" + _sid(S)
+
+
 def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -1469,6 +1476,10 @@ async def reset_session():
     # Replace, not clear in place (KeyError: 'checklist' otherwise).
     S = C.S
     _session_allowlist.pop(_sid(S), None)
+    # The chat keeps its id, so its tool results would otherwise survive the reset.
+    forget = getattr(_eng(), "forget_session_state", None)
+    if forget is not None:
+        forget(_tool_state_key(S))
     S.messages = []
     S.trajectory_state = {}
     S.last_trace = None
@@ -1895,13 +1906,23 @@ _ATTACHMENT_MAX_COUNT = 5
 _ATTACHMENT_CONTEXT_HEADER = "\n\n[Agent8088 attachment context — not shown in chat]\n"
 
 
-def _attachment_session(C, S=None) -> str:
-    name = str((S or C.S).name or "web-session")
-    return re.sub(r"[^A-Za-z0-9_-]", "_", name)[:80] or "web-session"
+def _attachment_session(A, C, S=None) -> str:
+    """The chat's upload folder name, by chat id.
+
+    It used to be the chat's name, and every unnamed chat was "web-session", so
+    two unnamed chats shared one folder and each could open the other's uploads
+    (it is also the run's document root). A named chat that already has a folder
+    under its old name keeps it, so its earlier uploads still open."""
+    S = S or C.S
+    if S.name:
+        legacy = re.sub(r"[^A-Za-z0-9_-]", "_", str(S.name))[:80]
+        if legacy and legacy != "web-session" and (A.ARTIFACTS_ROOT / ".web-attachments" / legacy).is_dir():
+            return legacy
+    return "chat-" + _sid(S)
 
 
 def _attachment_index(A, C, S=None) -> Path:
-    directory = A.ARTIFACTS_ROOT / ".web-attachments" / _attachment_session(C, S)
+    directory = A.ARTIFACTS_ROOT / ".web-attachments" / _attachment_session(A, C, S)
     directory.mkdir(parents=True, exist_ok=True)
     return directory / "index.json"
 
@@ -2962,6 +2983,8 @@ async def _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C
                     memory_run_id=S.name or None,
                     memory_source_channel="web",
                     memory_background=True,
+                    # Tool results (last output, stored outputs) stay with this chat.
+                    session_key=_tool_state_key(S),
                     spin=spin, on_calls=on_calls, on_tool=on_tool,
                     on_result=on_result, on_escalation=on_escalation,
                     on_answer=on_answer, on_token=on_token,

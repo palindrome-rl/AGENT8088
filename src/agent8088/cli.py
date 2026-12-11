@@ -362,6 +362,10 @@ class Session:
         self.live_turn = None
         self.live_turn_started = 0.0
         self.name = ""
+        # Names this conversation's tool state in the engine (last output, stored
+        # outputs, last diff). A new one is drawn whenever the chat changes, so
+        # /new, /resume and /reset never see the previous chat's tool results.
+        self.state_key = uuid.uuid4().hex
         self.source = "cli"
         # Set by the interactive REPL only: its first chat turn creates a saved
         # session. One-shot/--prompt-file runs stay ephemeral.
@@ -2751,6 +2755,9 @@ def do_chat(query):
                 # apart from one learned in another session.
                 memory_run_id=S.name or None,
                 memory_source_channel="cli",
+                # The engine keeps tool results (last output, stored outputs) per
+                # chat; this names the chat so /new or /resume starts clean.
+                session_key="cli:" + S.state_key,
                 # The REPL has already rendered its answer by the time the
                 # extraction call runs, so it goes on a background thread and the
                 # user never waits for it. The gateway and cron stay synchronous.
@@ -6488,6 +6495,15 @@ def cmd_logs(args):
     return 0
 
 
+def _start_new_tool_state():
+    """Give the chat a fresh key for its tool state in the engine and drop the
+    old state, so the next turn cannot read the previous chat's tool results."""
+    forget = getattr(A, "forget_session_state", None)
+    if forget is not None:
+        forget("cli:" + S.state_key)
+    S.state_key = uuid.uuid4().hex
+
+
 def cmd_new(rest):
     try:
         name = _session_name(rest)
@@ -6505,6 +6521,7 @@ def cmd_new(rest):
     S.last_trace = None
     S.last_usage = None
     S.tool_log.clear()
+    _start_new_tool_state()
     S.name = name
     _save_active_session()
     console.print(f"[#237dd7]new session[/#237dd7] → {name}")
@@ -6597,6 +6614,7 @@ def cmd_resume(rest):
         console.print("[red]could not load session:[/red] invalid message data")
         return
     _save_active_session()
+    _start_new_tool_state()
     S.messages[:] = messages
     S.trajectory_state = (data.get("trajectory_state", {})
                           if isinstance(data.get("trajectory_state", {}), dict) else {})
@@ -6628,6 +6646,7 @@ def cmd_reset(_):
         return
     S.messages.clear()
     S.trajectory_state.clear()
+    _start_new_tool_state()
     S.hold = False
     S.last_trace = None
     S.tool_log.clear()
