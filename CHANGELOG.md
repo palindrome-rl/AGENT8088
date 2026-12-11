@@ -15,6 +15,14 @@ All notable changes to Agent8088 are recorded here. The format follows
   switches to that chat's results. Unnamed web chats also shared one upload folder, which is the run's document root,
   so one could open another's uploads. Upload folders are now keyed by the chat's id; a named chat that already has
   uploads under its name keeps that folder.
+- The web server kept one viewed chat for every client, so opening or starting a chat on one client (a phone, another
+  browser tab) moved every other client to it, and a client that connected was shown whatever chat another was on. A
+  client that names itself, with an `X-Agent8088-Client` header, a `client_id` query parameter or a `hello` frame on
+  the socket, now has its own view: `/api/status`, `/api/history`, `/api/sessions/new`, `resume`, `reset`, `compact`,
+  uploads and slash commands read and move only that client's chat. `/api/status` and `/api/history` also take
+  `?session_id=` to read a chat without opening it, and `reset` and `compact` take `session_id` in the body. A chat
+  open on two clients is one Session, so neither overwrites the other's turns, and when a turn ends the other clients
+  viewing that chat get a `session_updated` event. Clients that send no id keep the old shared view.
 - The page check reported "clicking the first control changed nothing on the page" for every page that draws with WebGL
   (games, maps, 3D viewers), even when the click visibly changed the scene. It compared `toDataURL()` readbacks, and a
   WebGL canvas reads back blank unless the page keeps its drawing buffer, so the page looked identical before and after.
