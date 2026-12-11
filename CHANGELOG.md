@@ -8,6 +8,16 @@ All notable changes to Agent8088 are recorded here. The format follows
 
 ### Fixed
 
+- Semantic memory recall was off on many fresh installs, and the advice given was wrong. The installers pulled the
+  embedding model only when Ollama was already installed and running: an installed but stopped Ollama made the pull
+  fail, and a machine without Ollama got keyword-only recall with no word about it. The runtime warning then said
+  to run `agent8088 --memory-setup`, which installs the mem0 backend and does nothing for embeddings. The new
+  `agent8088 --embeddings-setup` starts an installed Ollama, offers to install Ollama when it is missing (never
+  without a yes) and pulls `nomic-embed-text`. Both installers do the same: a stopped Ollama is started, and a
+  missing one is offered in an interactive install (default no) or installed with `-WithOllama` / `--with-ollama`
+  or `AGENT8088_INSTALL_OLLAMA=1`. The install summary says whether recall uses meaning or keywords only, `/doctor`
+  reports a stopped or missing Ollama with the fix, and the runtime warning names the new command.
+
 - A chat could read another chat's tool results. The last tool output, the stored outputs behind `last_output ref=...`
   and the last write's diff were kept once for the whole process, so a new web chat, or the CLI after `/new`,
   `/resume` or `/reset`, could call `last_output` and get the previous chat's output, and was offered its stored refs.

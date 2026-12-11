@@ -4773,6 +4773,33 @@ def run_memory_setup():
     return 0
 
 
+def _embeddings_host() -> str:
+    """The Ollama that memory asks for embeddings (the `ollama` provider's base URL)."""
+    base = None
+    try:
+        base = getattr(A.get_client("ollama")[0], "base_url", None)
+    except Exception:  # noqa: BLE001 -- fall back to the configured/default host
+        base = None
+    return A.local_models.resolve_host(str(base) if base else None)
+
+
+def run_embeddings_setup(install=None):
+    """`agent8088 --embeddings-setup`: turn on semantic memory recall.
+
+    Starts an installed Ollama that is not running, offers to install Ollama
+    when it is missing, and pulls the embedding model. Memory works without
+    any of it, by keywords only, so this is never forced on anyone.
+    """
+    from agent8088 import embeddings_setup
+    provider = str(getattr(A, "MEMORY_EMBED_PROVIDER", "ollama"))
+    model = str(A.APP_CONFIG.get("memory_embed_model") or DEFAULT_EMBED_MODEL).strip()
+    if provider != "ollama":
+        print(f"Embeddings come from the '{provider}' provider (memory_embed_provider), "
+              f"not Ollama, so there is nothing to set up here. It must serve {model}.")
+        return 0
+    return embeddings_setup.run(model, _embeddings_host(), install=install)
+
+
 def _libreoffice_install_command():
     """The system package-manager command that installs LibreOffice here, or
     None. Same package sources as install.sh / install.ps1's opt-in stage."""
@@ -5201,9 +5228,16 @@ def _doctor_embed_check():
         return []
     embed = str(A.APP_CONFIG.get("memory_embed_model") or DEFAULT_EMBED_MODEL).strip()
     try:
-        installed = A.local_models.list_installed_models()
-    except Exception:  # noqa: BLE001 -- no Ollama here: the provider check says so
-        return []
+        installed = A.local_models.list_installed_models(_embeddings_host())
+    except Exception:  # noqa: BLE001 -- Ollama is missing or not running
+        from agent8088 import embeddings_setup
+        if embeddings_setup.ollama_executable() is None:
+            return [_doctor_check("Semantic recall", "info",
+                                  "keyword-only — Ollama is not installed (optional)",
+                                  "`agent8088 --embeddings-setup`", "embeddings_setup")]
+        return [_doctor_check("Semantic recall", "warn",
+                              "Ollama is installed but not running — recall falls back to keyword search",
+                              "`agent8088 --embeddings-setup`", "embeddings_setup")]
     names = {str(m.get("name") or m.get("model") or "") for m in installed}
     if embed in names or f"{embed}:latest" in names:
         return [_doctor_check("Semantic recall", "ok", f"{embed} available")]
@@ -5443,6 +5477,11 @@ def _repair_memory_setup(_arg=""):
     return run_memory_setup() == 0, "ran --memory-setup"
 
 
+def _repair_embeddings_setup(_arg=""):
+    # /doctor --fix already asked; installing Ollama itself still gets its own yes.
+    return run_embeddings_setup() == 0, "ran --embeddings-setup"
+
+
 # repair id -> (question, function(arg) -> (ok, detail), command shown when declined)
 _DOCTOR_REPAIRS = {
     "seed_config": ("Write a default config.txt?", _repair_seed_config, "agent8088 --setup"),
@@ -5451,6 +5490,8 @@ _DOCTOR_REPAIRS = {
                    "python -m playwright install chromium"),
     "memory_setup": ("Install the mem0 memory backend?", _repair_memory_setup,
                      "agent8088 --memory-setup"),
+    "embeddings_setup": ("Set up Ollama and the embedding model for semantic recall?",
+                         _repair_embeddings_setup, "agent8088 --embeddings-setup"),
 }
 
 
@@ -7338,8 +7379,9 @@ def _report_embedder_unavailable(report):
     if report.get("embedder_error"):
         console.print(f"[dim]  {report['embedder_error']}[/dim]")
     if where == "ollama":
-        console.print("[dim]  Fix it in a terminal (not at this prompt):[/dim]")
-        console.print(f"[dim]      ollama pull {report['embed_model']}[/dim]")
+        console.print("[dim]  Fix it in a terminal (not at this prompt); this starts or "
+                      "installs Ollama and pulls the model:[/dim]")
+        console.print("[dim]      agent8088 --embeddings-setup[/dim]")
     else:
         # The common real setup: chat served by one host, embeddings by another.
         console.print(f"[dim]  Embeddings are asked of [bold]{where}[/bold]. If your "
@@ -10706,6 +10748,9 @@ def main():
     parser.add_argument("--sandbox-setup", action="store_true", help="install the free native sandbox runtime")
     parser.add_argument("--memory-setup", action="store_true",
                         help="install the mem0 memory backend and make it the default engine")
+    parser.add_argument("--embeddings-setup", action="store_true",
+                        help="turn on semantic memory recall: start or install Ollama "
+                             "(asks first) and pull the embedding model")
     parser.add_argument("--libreoffice-setup", action="store_true",
                         help="install LibreOffice for document conversion, legacy Office formats and formula recalculation")
     parser.add_argument("--gateway", action="store_true", help="run the messaging gateway (Slack/WhatsApp/Discord/Email/Telegram) instead of the REPL")
@@ -10790,6 +10835,8 @@ def main():
         return 0 if A.native_sandbox_verified() or A.wsl_sandbox_verified() else 1
     if args.memory_setup:
         return run_memory_setup()
+    if args.embeddings_setup:
+        return run_embeddings_setup()
     if args.libreoffice_setup:
         return run_libreoffice_setup()
     if args.resume and not args.prompt_file:
