@@ -369,6 +369,7 @@ export type WSEvent = (
   | { type: 'error'; message: string }
   | { type: 'notice'; level: 'warning'; text: string }
   | { type: 'session_saved'; name: string }
+  | { type: 'session_updated'; session_id: string }
   | { type: 'memory_captured'; facts: string[] }
   | { type: 'command_result'; command: string; result: string; structured?: unknown; session_id?: string }
 ) & { session_id?: string }

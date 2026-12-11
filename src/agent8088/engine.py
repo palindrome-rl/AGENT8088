@@ -7,7 +7,7 @@ A single shared agent loop (run_agent) drives both modes:
   - one-shot / headless mode (query as args, optional --trace)
 """
 import ast, asyncio, hashlib, math, operator, random, signal, sys, subprocess, json, re, os, shlex, shutil, stat, tempfile, threading, time, uuid, atexit, warnings, urllib.error, urllib.parse, urllib.request, platform, zipfile  # readline enables input history
-from collections import Counter
+from collections import Counter, OrderedDict
 import fnmatch
 import inspect
 import queue
@@ -21193,9 +21193,14 @@ _document_usage_lock = threading.Lock()
 
 def run_agent(messages, *, budget=None, memory_identity=None, memory_run_id=None,
               memory_source_channel="", memory_background=False, memory_capture=True,
-              trajectory_state=None, on_trajectory_state=None, **kwargs):
+              trajectory_state=None, on_trajectory_state=None, session_key=None, **kwargs):
     """Run one agent turn under a resource budget. See _run_agent_loop for the
     full hook documentation — every keyword is forwarded to it unchanged.
+
+    session_key names the conversation this turn belongs to. The outermost turn
+    switches the engine's per-session tool state to it (activate_session_state),
+    so one chat never reads another chat's last output or stored outputs. None
+    leaves the state as it is, for callers that run inside an existing turn.
 
     This thin wrapper exists so `_active_budget` is published for the duration
     of the turn (subagents and plan steps read it, since there is no way to
@@ -21210,6 +21215,8 @@ def run_agent(messages, *, budget=None, memory_identity=None, memory_run_id=None
     neither recalls nor writes.
     """
     global _active_budget, _result_view_window, _run_start_files
+    if session_key is not None and _active_budget is None and not kwargs.get("depth"):
+        activate_session_state(session_key)
     previous_start_files = _run_start_files
     previous_view_window = _result_view_window
     if _active_budget is None:
@@ -21398,6 +21405,51 @@ def run_agent(messages, *, budget=None, memory_identity=None, memory_run_id=None
 # Full tool outputs, kept whole so the elided middle stays retrievable. Bounded
 # because a long session would otherwise hold every byte any command printed.
 _OUTPUT_STORE = tool_output.OutputStore()
+
+
+# ---------------------------------------------------------------------------
+# Tool state per session
+# ---------------------------------------------------------------------------
+# The last tool's output, its name, the last write's diff and the stored outputs
+# belong to one conversation. They are module globals because the CLI, the web
+# server and many tests read them as attributes, so instead of moving them the
+# active session's values live in the globals and the others wait here. A run
+# for a different session swaps them (activate_session_state). Without this, a
+# new chat could call last_output, or read a stored ref, and see another chat's
+# results. One turn runs at a time in every front end, so a swap never races.
+_SESSION_STATE_LIMIT = 32
+_session_states: "OrderedDict[str, tuple]" = OrderedDict()
+_session_state_key = ""
+
+
+def _fresh_session_state() -> tuple:
+    return "", "", [], tool_output.OutputStore()
+
+
+def activate_session_state(key) -> None:
+    """Make `key`'s tool state the active one, keeping the current session's
+    state to come back to. A session seen for the first time starts empty."""
+    global _session_state_key, _last_tool_output, _last_tool_name, _last_write_diff, _OUTPUT_STORE
+    key = str(key or "")
+    if key == _session_state_key:
+        return
+    _session_states[_session_state_key] = (_last_tool_output, _last_tool_name, _last_write_diff, _OUTPUT_STORE)
+    _session_states.move_to_end(_session_state_key)
+    restored = _session_states.pop(key, None) or _fresh_session_state()
+    _last_tool_output, _last_tool_name, _last_write_diff, _OUTPUT_STORE = restored
+    _session_state_key = key
+    while len(_session_states) > _SESSION_STATE_LIMIT:
+        _session_states.popitem(last=False)
+
+
+def forget_session_state(key) -> None:
+    """Drop `key`'s tool state: a reset chat keeps its id but starts clean."""
+    global _last_tool_output, _last_tool_name, _last_write_diff, _OUTPUT_STORE
+    key = str(key or "")
+    if key == _session_state_key:
+        _last_tool_output, _last_tool_name, _last_write_diff, _OUTPUT_STORE = _fresh_session_state()
+    else:
+        _session_states.pop(key, None)
 
 # Verdicts read from command output, kept outside the message list. Tool results
 # get clamped and eventually compacted away; this record does not, so "the suite
