@@ -366,6 +366,9 @@ class Session:
         # outputs, last diff). A new one is drawn whenever the chat changes, so
         # /new, /resume and /reset never see the previous chat's tool results.
         self.state_key = uuid.uuid4().hex
+        # (name, revision) of the session file last loaded or written; see
+        # write_session_checked.
+        self.file_revision = None
         self.source = "cli"
         # Set by the interactive REPL only: its first chat turn creates a saved
         # session. One-shot/--prompt-file runs stay ephemeral.
@@ -534,6 +537,75 @@ def save_session_file(path, data):
     return _write_private_text(path, json.dumps(data, indent=2))
 
 
+# --- Two programs saving one session ----------------------------------------
+# The CLI and the web server are separate processes that save the same session
+# files, each rewriting the whole file. With the same chat open in both, the
+# later save silently dropped the other's turns. Each save now bumps the file's
+# "revision", and each program remembers the revision it last loaded or wrote.
+# A save that finds a newer revision than it knew is written as a fork
+# ("<name>-2") instead, so both conversations are kept. A Session that never
+# loaded the file (or loaded it under another name) is not checked.
+
+def _file_revision(data):
+    revision = data.get("revision") if isinstance(data, dict) else None
+    return revision if isinstance(revision, int) and revision >= 0 else 0
+
+
+def note_session_revision(session, name, data):
+    """Remember the revision of the file `session` was just loaded from."""
+    session.file_revision = (name, _file_revision(data))
+
+
+def _known_revision(session, name):
+    known = getattr(session, "file_revision", None)
+    if isinstance(known, tuple) and len(known) == 2 and known[0] == name:
+        return known[1]
+    return None
+
+
+def _fork_name(name):
+    """A free name for a forked copy, claimed with an exclusive create."""
+    base = name[:SESSION_NAME_MAX - 6]
+    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    for n in range(2, 10_000):
+        candidate = f"{base}-{n}"
+        try:
+            with open(_session_path(candidate), "x", encoding="utf-8"):
+                return candidate
+        except FileExistsError:
+            continue
+    raise OSError(f"no free session name for a copy of {name!r}")
+
+
+def write_session_checked(session, name, build):
+    """Save `session` as `name` unless another program saved it since this one
+    loaded or last wrote it; then save it as a fork. `build(previous)` makes the
+    file's JSON from the file's current content (None for a fork, which is a
+    new chat with its own id). Returns the name written."""
+    path = _session_path(name)
+    previous = _read_session_file(path)
+    current = _file_revision(previous)
+    known = _known_revision(session, name)
+    if known is not None and current > known:
+        fork = _fork_name(name)
+        data = build(None)
+        data.update(name=fork, revision=1, forked_from=name)
+        save_session_file(_session_path(fork), data)
+        session.name = fork
+        session.file_revision = (fork, 1)
+        return fork
+    data = build(previous)
+    data["revision"] = current + 1
+    save_session_file(path, data)
+    session.file_revision = (name, current + 1)
+    return name
+
+
+def fork_warning(original, fork):
+    return (f"session {original!r} was saved by another window since this one opened it, so this conversation "
+            f"was saved as {fork!r} instead of overwriting it. /resume {original} shows the other one.")
+
+
 def build_session_data(name, previous=None):
     """Version-2 session JSON for the active conversation S.
 
@@ -579,8 +651,10 @@ def _save_active_session():
     """Persist the active session; a chat with no name yet stays ephemeral."""
     if not S.name:
         return
-    path = _session_path(S.name)
-    save_session_file(path, build_session_data(S.name, _read_session_file(path)))
+    name = S.name
+    saved = write_session_checked(S, name, lambda previous: build_session_data(name, previous))
+    if saved != name:
+        console.print(f"[yellow]{fork_warning(name, saved)}[/yellow]")
 
 
 def _save_session_safely():
@@ -6619,6 +6693,10 @@ def cmd_resume(rest):
     S.trajectory_state = (data.get("trajectory_state", {})
                           if isinstance(data.get("trajectory_state", {}), dict) else {})
     S.hold = bool(data.get("hold", False))
+    if _known_revision(S, name) is None:
+        # Another chat was open: this is the file's revision as read. (Resuming
+        # the chat already open keeps the revision its save above just wrote.)
+        note_session_revision(S, name, data)
     S.name = name
     S.temperature = float(data.get("temperature", 0.8))
     # Fall back to what this session already has, not to a literal: a session

@@ -23,6 +23,11 @@ All notable changes to Agent8088 are recorded here. The format follows
   `?session_id=` to read a chat without opening it, and `reset` and `compact` take `session_id` in the body. A chat
   open on two clients is one Session, so neither overwrites the other's turns, and when a turn ends the other clients
   viewing that chat get a `session_updated` event. Clients that send no id keep the old shared view.
+- With one chat open in both the CLI and the web UI, each save rewrote the whole session file, so the later save
+  dropped the other's turns without a word. Session files now carry a `revision` that every save bumps, and each
+  program remembers the revision it loaded or last wrote. A save that finds a newer one is written as a copy
+  (`<name>-2`, with `forked_from` and a new id) and the CLI says so; both conversations are kept. Files from before
+  this change load and save as before.
 - The page check reported "clicking the first control changed nothing on the page" for every page that draws with WebGL
   (games, maps, 3D viewers), even when the click visibly changed the scene. It compared `toDataURL()` readbacks, and a
   WebGL canvas reads back blank unless the page keeps its drawing buffer, so the page looked identical before and after.

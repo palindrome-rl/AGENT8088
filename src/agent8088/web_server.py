@@ -1232,10 +1232,27 @@ def _save_session(C, S) -> None:
     The file's id/source/created_at win over memory; unnamed drafts stay unsaved."""
     if not S.name:
         return
-    path = C._session_path(S.name)
-    previous = _read_session_file(path)
-    S.id = _file_session_id(previous) or _sid(S)
-    _save_session_file(path, {
+    name = S.name
+    checked = getattr(C, "write_session_checked", None)
+    if checked is None:  # a CLI module without the save check (tests' stand-ins)
+        path = C._session_path(name)
+        _save_session_file(path, _session_data(C, S, _read_session_file(path)))
+        return
+    saved = checked(S, name, lambda previous: _session_data(C, S, previous))
+    if saved != name:
+        # Another program (the CLI) saved this chat since it was opened here;
+        # this copy went to a new name, with a new id, rather than overwrite
+        # those turns.
+        log.warning("%s", C.fork_warning(name, saved))
+
+
+def _session_data(C, S, previous) -> dict:
+    """The session file's JSON for S. A fork (previous is None) is a new chat."""
+    if previous is None:
+        previous, S.id = {}, uuid.uuid4().hex
+    else:
+        S.id = _file_session_id(previous) or _sid(S)
+    return {
         "version": 2,
         "id": S.id,
         "source": previous.get("source") or "web",
@@ -1256,7 +1273,7 @@ def _save_session(C, S) -> None:
         "last_trace": S.last_trace,
         "conversation_trace": S.conversation_trace,
         "trace_path": S.trace_path,
-    })
+    }
 
 
 def _blank_session(C, name: str = ""):
@@ -1273,6 +1290,7 @@ def _blank_session(C, name: str = ""):
     S.disabled_skills = set(getattr(C.S, "disabled_skills", ()))
     S.name = name
     S.id = uuid.uuid4().hex
+    S.file_revision = None  # not the viewed chat's file
     return S
 
 
@@ -1301,6 +1319,11 @@ def _load_session(C, name: str, data: dict):
     S.conversation_trace = trace if isinstance(trace, list) else []
     S.trace_path = str(data.get("trace_path") or "")
     S.id = _file_session_id(data) or S.id
+    # The revision it was loaded at, so a later save notices a CLI save in between.
+    S.file_revision = None
+    note = getattr(C, "note_session_revision", None)
+    if note is not None:
+        note(S, name, data)
     return S
 
 
