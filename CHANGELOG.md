@@ -8,6 +8,40 @@ All notable changes to Agent8088 are recorded here. The format follows
 
 ### Fixed
 
+- The page check reported "clicking the first control changed nothing on the page" for every page that draws with WebGL
+  (games, maps, 3D viewers), even when the click visibly changed the scene. It compared `toDataURL()` readbacks, and a
+  WebGL canvas reads back blank unless the page keeps its drawing buffer, so the page looked identical before and after.
+  Those false failures also kept the post-check loop open until its cap ended the run. The check now compares a
+  screenshot of each visible canvas as well. A canvas that cannot be captured is reported as "not verified", never as
+  "changed nothing", and a button that really does nothing still fails.
+- A run stopped by the post-check backstop, the turn budget or `/finish` could end on a one-line "Final answer below."
+  with no answer under it, because the last no-tools call was accepted as it came. A reply that is only a lead-in (or
+  empty) now gets one more call, with thinking reduced and the order of the answer spelled out (what is done, what
+  was checked and how, what is not done or broken). If that is a lead-in too, it is not passed off as the answer: the
+  run ends with its usual plain ending and the harness's own notes on files, checks and open parts. The stub is
+  recorded in the trace as `stub_answer`.
+- In a build spread over several sessions, the completion check called finished work "missing or empty" and sent the
+  model back to prove files it had already made, round after round. A name written as the tail of an address
+  (`.../ne_10m_lakes.zip`) was looked for at the project root, and a file listed by its short name (`01_boundaries.py`)
+  while the request names its folder (`pipeline/`) only counted if this session had written it, not an earlier one.
+  A `...` stand-in is no longer a required path, and a non-empty file of that name inside a folder the request names
+  now counts. A file under a folder the request does not name, or an empty one, is still missing.
+- A dropped connection to a hosted model API ended the run after two or three attempts, with "Can't reach ...". A refused
+  connection or a failed DNS lookup was always treated as "the server is not there" and the backoff ladder was skipped.
+  That is right for a model on this machine or a private network, where it means the server is not running, but for a
+  hosted API (OpenRouter and the like) it is usually a passing network outage. Those errors now use the same backoff
+  ladder as a timeout or a 5xx (`api_max_retries`, about 31 s by default). Local and private addresses still fail fast.
+- A `browser_test` made only of existence probes (`typeof window.app === 'object' && typeof window.app.reset ===
+  'function'`) counted as a passing check of the work, because "PASSED, N expectations met" was read as proof. Such a
+  test passes as soon as the code loads, whatever it does, so it cleared the "changed work has no verification" reminder
+  with nothing seen working. A test whose every expectation is an existence probe now says so in its result and no
+  longer settles verification, so the reminder still applies. A test with even one real check (a click and the text it
+  shows, a value compared, a state flag) is unchanged.
+- `browser_test` failed with "needs the url of a running service" whenever the model left `url` out, even with exactly
+  one service running, and each failure cost a turn. It now tests that one service. With several running it lists their
+  addresses and asks which, and with none it says to start one. A `url` the model gives is never replaced. Malformed
+  `steps` JSON now shows the text around the error, and a list sent as an escaped string inside a string is read
+  instead of rejected.
 - An empty reply could end a run with the work undone. Before any tool had run, a request the work-verb list did not
   recognise ("drop the unused columns", "follow RUNBOOK.md", "free up disk space", "email the team") was answered with
   "Reply now with your final answer ... do not call any tools", and the run ended in about 15 seconds. After tools had

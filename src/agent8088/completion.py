@@ -247,6 +247,32 @@ def only_announces_next_step(reply: str) -> bool:
     return bool(_NEXT_STEP_START.match(text))
 
 
+# --- 1a''. A heading with nothing under it ------------------------------------------------
+#
+# The last call of a stopped run is made with no tools, to report the work. A model that spends it on a lead-in
+# ("Final answer below.") and then ends the reply leaves the user with one line. Only a reply that is nothing but such
+# a lead-in counts: any content after it, however short, is an answer.
+_STUB_NOUN = (r"(?:(?:final|complete|full|detailed|brief|short)\s+)*"
+              r"(?:answers?|summary|report|results?|findings|status|response|reply|write-?up)")
+_STUB_LEAD = re.compile(
+    rf"^\W*(?:(?:here(?:['’]s|\s+is|\s+are)|this\s+is)\s+)?(?:(?:my|the|your|our)\s+)?{_STUB_NOUN}"
+    r"\s*(?:(?:is|are)\s+)?(?:below|follows?|as\s+follows|here|next|to\s+follow|:)?\W*$", re.IGNORECASE)
+STUB_MAX_CHARS = 80
+
+
+def is_stub_answer(reply: str) -> bool:
+    """A reply that is empty or only a lead-in to an answer that never came ("Final answer below.", "Here is the summary:")."""
+    text = (reply or "").strip()
+    if not text:
+        return True
+    return len(text) <= STUB_MAX_CHARS and bool(_STUB_LEAD.match(text))
+
+
+STUB_RETRY_ASK = ("Your last reply was only a heading with nothing under it, so the user got no account of the work. Write "
+                  "the whole answer now, in plain text, in this order: what is done and works; what was checked and "
+                  "how; what is not done, not verified or broken. Do not call a tool and do not add a heading and stop.")
+
+
 # --- 1a'. The same, in the middle of a run ----------------------------------------------
 #
 # After the first tool call the model may still answer with a promise instead of a call: "Now creating the files.", "Workspace
@@ -501,6 +527,12 @@ def _is_optional_file(sentence: str, path_start: int, cue_start: int) -> bool:
     return bool(_OFFERED_AS_CHOICE.search(sentence[max(0, cue_start - 40):cue_start]))
 
 
+def _elided_path(path: str) -> bool:
+    """A path with a `...` stand-in for its folders (`.../ne_10m_lakes.zip`): the real location is not known from
+    the request, so no single file can be called missing. `./` and `../` are real folders and stay."""
+    return any(len(part) > 2 and not part.strip(".") for part in re.split(r"[\\/]", path))
+
+
 def named_output_paths(request: str) -> list[str]:
     """Paths the request asks to be created, in the order they are named.
 
@@ -527,6 +559,8 @@ def named_output_paths(request: str) -> list[str]:
             if _not_a_deliverable(sentence, match.start(), match.end(), cues[-1].end()):
                 continue
             path = match.group(1).rstrip(".")
+            if _elided_path(path):
+                continue
             if path not in found:
                 found.append(path)
     # The bare name of a file the request also places under a stand-in folder lives in that folder, not at the top.
@@ -779,6 +813,19 @@ def _written_in_named_folder(path: str, request: str, candidates: Iterable[str],
     return False
 
 
+def _present_in_named_folder(path: str, request: str, roots: Iterable[Path]) -> bool:
+    """The request names `path` (01_boundaries.py) by its short name and, elsewhere, the folder it belongs to
+    (pipeline/); a non-empty file of that name is already inside that folder.
+
+    A long project is built over many sessions, and the files an earlier session left in the folder are the files the
+    plan lists: only counting those written in this session called them missing, and sent the model back to prove work
+    it had already done. The folder must be one the request itself names, and the file must have content."""
+    normal = path.replace("\\", "/")
+    if not normal or "/" in normal or normal.startswith(("~", ".")) or Path(path).is_absolute():
+        return False
+    return any(_nonempty_file(Path(root) / folder / normal) for root in roots for folder in _named_folders(request))
+
+
 def _written_under_named_dir(folder: str, request: str, candidates: Iterable[str],
                              roots: Iterable[Path], mirrors: Iterable[Path]) -> bool:
     """A folder the request names (proj/, public/) holds files the run wrote, one level inside the
@@ -828,7 +875,8 @@ def missing_outputs(request: str, reply: str, written: Iterable[str],
     for path in named_output_paths(request):
         satisfied = (any(_nonempty_file(c) for c in _candidates(path, roots))
                      or _landed_copy(path, landed, roots + mirrors)
-                     or _written_in_named_folder(path, request, wrote_at, roots + mirrors))
+                     or _written_in_named_folder(path, request, wrote_at, roots + mirrors)
+                     or _present_in_named_folder(path, request, roots))
         if not satisfied and supplied_input(request, path, _candidates(path, roots + mirrors),
                                             start_files, written, roots + mirrors):
             continue

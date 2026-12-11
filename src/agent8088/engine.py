@@ -2052,6 +2052,23 @@ def _is_local_url(url: str) -> bool:
     return address.is_loopback or address.is_private
 
 
+def _endpoint_is_remote(client) -> bool:
+    """Whether a model client talks to a host outside this machine and its private network.
+
+    A refused connection or a failed DNS lookup means different things at the two kinds of endpoint. On this machine or a
+    private network it means the server is not running, and a backoff ladder only delays the message saying so. For a hosted
+    API (openrouter.ai) it is a passing outage of the network, which the ladder is there to ride out. Unknown, empty or
+    non-http endpoints are not called remote, so they keep failing fast.
+    """
+    url = str(getattr(client, "base_url", "") or "")
+    try:
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.hostname or ""
+    except ValueError:
+        return False
+    return parsed.scheme.lower() in ("http", "https") and bool(host) and not _is_local_url(url)
+
+
 # Output redirections (`2>&1`, `2>nul`, `>/dev/null`, `> out.txt`) say where output goes, not where a request goes. The lexer splits
 # `2>&1` into `2>`, `&` and `1`, which then read as extra targets.
 _REDIRECTION = re.compile(r"""(?<=\s)(?:\d|&)?>{1,2}(?:&\d+|\s*[^\s"'`;&|<>()]+)""")
@@ -4827,9 +4844,11 @@ def _create_completion_with_fallback(messages, tools, *, temperature, system_pro
                         _explain(error, model=active_model).kind == "model_not_found"):
                     break
                 raise
-            if is_unreachable(error):
-                # Connection refused / DNS: the server is not there, and a
-                # backoff ladder only delays the message saying so.
+            if is_unreachable(error) and not _endpoint_is_remote(active_client):
+                # Connection refused / DNS on this machine or a private network:
+                # the server is not there, and a backoff ladder only delays the
+                # message saying so. A hosted API that cannot be reached is a
+                # passing network outage, so that goes through the ladder.
                 break
             retry_after_ms = _extract_retry_after(error)
             if retry_after_ms is not None and retry_after_ms > API_RETRY_MAX_DELAY_MS:
@@ -8548,12 +8567,30 @@ def _runs_a_test_runner(command: str) -> bool:
                for part in segments)
 
 
+def _running_service_urls() -> list:
+    """The addresses of the services this session runs now, in start order."""
+    if _services_registry is None:
+        return []
+    return [s.url for s in _services_registry.services.values() if s.handle.alive()]
+
+
+def _sole_service_url() -> str:
+    """The address of the one running service, or "" when none or several run (then the model must say which)."""
+    urls = _running_service_urls()
+    return urls[0] if len(urls) == 1 else ""
+
+
 def _browser_test_target_error(url: str) -> str:
     """Why browser_test may not open `url`, or "". It reaches only a service this session started and still runs:
     http on 127.0.0.1 (or localhost) at that service's host port."""
     parts = urllib.parse.urlsplit(url or "")
     if not url:
-        return "Error: browser_test needs the url of a running service (service_start gives it)."
+        running = _running_service_urls()
+        if running:
+            return ("Error: browser_test needs the url of the service to test, and several are running: "
+                    + ", ".join(running) + ". Pass one of them as url.")
+        return ("Error: browser_test needs the url of a running service, and none is running. "
+                "Start the app with service_start, which gives the address.")
     host = (parts.hostname or "").lower()
     try:
         port = parts.port
@@ -8662,7 +8699,10 @@ def _browser_test_status(name: str, result: str, status: str) -> str:
     text = _unwrap_untrusted(raw).strip()
     if text.startswith("browser test FAILED"):
         return "failed"
-    if text.startswith("browser test PASSED") and "No expect_* step" not in text.split("\n", 1)[0]:
+    first_line = text.split("\n", 1)[0]
+    if (text.startswith("browser test PASSED") and "No expect_* step" not in first_line
+            and "only checks that something is defined" not in first_line):
+        # A test of nothing but existence probes ran, but it shows the code loaded, not that it works.
         return "passed"
     return status if status not in ("passed", "failed") else "unknown"
 
@@ -16957,6 +16997,11 @@ def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) ->
         command = str(args.get("action") or "list").strip().lower()
     elif mode == "browser" and name == "browser_test":
         command = str(args.get("url") or "").strip()
+        if not command:
+            # One service running: that is the page under test, whatever the model left out.
+            command = _sole_service_url()
+            if command:
+                args["url"] = command
         blocked = _browser_test_target_error(command)
         if blocked:
             _audit("tool_call", tool=name, mode=mode, decision="denied", detail=command[:200],
@@ -23047,23 +23092,41 @@ def _answer_from_context(messages, *, system_prompt, temperature, budget, on_tok
            "Answer now from what you already have: give the result you did "
            "reach and say plainly what is still missing. Do not ask to "
            "continue and do not request another tool.")
-    try:
+
+    def one_call(conversation, **extra):
         response = _create_completion_with_fallback(
-            messages + [{"role": "user", "content": ask}], [],
+            conversation, [],
             temperature=temperature, system_prompt=system_prompt,
-            on_token=on_token, interrupt_check=interrupt_check,
+            interrupt_check=interrupt_check,
             trace=trace, turn=turn, client_override=client,
-            provider_override=provider_name, model_override=model_name,
+            provider_override=provider_name, model_override=model_name, **extra,
         )
+        message = response.choices[0].message
+        if budget is not None:
+            budget.add_usage(response, text=(message.content or ""))
+        return _strip_reasoning(message.content or "").strip()
+
+    asked = messages + [{"role": "user", "content": ask}]
+    try:
+        text = one_call(asked, on_token=on_token)
+        if not completion_checks.is_stub_answer(text):
+            return text
+        # Only a lead-in ("Final answer below.") came back. Ask once more, with thinking reduced and the order
+        # of the answer spelled out; the stub stays in the conversation so the model sees what it just did.
+        if trace is not None:
+            trace.append({"turn": turn, "type": "stub_answer", "content": text[:120]})
+        if text:
+            asked = asked + [{"role": "assistant", "content": text}]
+        text = one_call(asked + [{"role": "user", "content": completion_checks.STUB_RETRY_ASK}],
+                        on_token=None, thinking="length_retry")
     except (AgentInterrupted, TurnBudgetExceeded):
         raise
     except Exception as exc:
         _log.info("final wrap-up round failed: %s", exc)
         return None
-    message = response.choices[0].message
-    if budget is not None:
-        budget.add_usage(response, text=(message.content or ""))
-    return _strip_reasoning(message.content or "").strip() or None
+    # A second stub is not an answer either: None sends the caller to its own plain ending, which carries the
+    # harness's task notes (files, checks, what is open).
+    return None if completion_checks.is_stub_answer(text) else text
 
 
 HOLD_ASK = ("The user has put this session on hold: no tools will run and nothing is executed now. Answer their "
