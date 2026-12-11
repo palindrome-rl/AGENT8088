@@ -45,7 +45,7 @@ test('WebSocket drop is surfaced to the user', async ({ page }) => {
     list.forEach((s: WebSocket) => s.close())
   })
   // Force it the reliable way: block the endpoint then reload.
-  await page.route('**/ws', (r) => r.abort('failed'))
+  await page.route('**/ws*', (r) => r.abort('failed'))
   await page.reload({ waitUntil: 'domcontentloaded' })
   await page.waitForTimeout(4000)
   const body = (await page.locator('body').innerText()).replace(/\s+/g,' ')
@@ -55,7 +55,7 @@ test('WebSocket drop is surfaced to the user', async ({ page }) => {
 })
 
 test('sending while socket is down does not silently swallow the message', async ({ page }) => {
-  await page.route('**/ws', (r) => r.abort('failed'))
+  await page.route('**/ws*', (r) => r.abort('failed'))
   await page.goto('/', { waitUntil: 'domcontentloaded' })
   await page.waitForTimeout(3000)
   const c = await composer(page)

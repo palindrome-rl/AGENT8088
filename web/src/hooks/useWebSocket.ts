@@ -4,6 +4,7 @@ import { useSessionStore } from '@/stores/session'
 import { useUIStore } from '@/stores/ui'
 import { scrubMarkup } from '@/lib/scrub'
 import { notifyTaskDone } from '@/lib/notify'
+import { getClientId } from '@/lib/clientId'
 import type { ChatMessage, PendingApprovalFrame, StatusInfo, WSClientMessage, WSEvent } from '@/types/api'
 
 /* ─────────────────────────────────────────────────────────
@@ -199,6 +200,11 @@ function wireSocket(ws: WebSocket) {
         void syncSession()
         void useQueryClientHelper().invalidateQueries({ queryKey: ['sessions'] })
         break
+      case 'session_updated':
+        // Another tab or device finished a turn in the chat shown here.
+        if (visible && !useSessionStore.getState().isStreaming) void syncSession(true)
+        void useQueryClientHelper().invalidateQueries({ queryKey: ['sessions'] })
+        break
       case 'session_saved':
         if (data.name && visible) setSessionName(data.name)
         void useQueryClientHelper().invalidateQueries({ queryKey: ['sessions'] })
@@ -312,7 +318,7 @@ function wireSocket(ws: WebSocket) {
 function ensureConnection() {
   if (disposed || (sharedWs && sharedWs.readyState <= WebSocket.OPEN)) return
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const wsUrl = `${protocol}//${window.location.host}/ws`
+  const wsUrl = `${protocol}//${window.location.host}/ws?client_id=${encodeURIComponent(getClientId())}`
   if (reconnectAttempts === 0) useSessionStore.getState().setConnection('connecting')
   let ws: WebSocket
   try {
