@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import base64
 import functools
+import hashlib
 import json
 import re
 import shlex
@@ -614,6 +615,30 @@ _STATE_JS = """() => {
   return JSON.stringify([h(document.documentElement.outerHTML), location.href, document.title, canvases, values]);
 }"""
 
+# toDataURL() reads a WebGL canvas back blank unless the page kept its drawing buffer, so the state above cannot tell
+# whether a click changed a 3D scene. What a person sees is in a screenshot, so the visible canvases are compared by their
+# pixels as well. Only the part inside the viewport is taken, and at most four canvases.
+_CANVAS_RECTS_JS = """() => [...document.querySelectorAll('canvas')].map(c => {
+  const r = c.getBoundingClientRect();
+  const x = Math.max(0, r.left), y = Math.max(0, r.top);
+  return {x: x, y: y, width: Math.min(innerWidth, r.right) - x, height: Math.min(innerHeight, r.bottom) - y};
+}).filter(r => r.width >= 16 && r.height >= 16).slice(0, 4)"""
+
+
+def _canvas_shots(tab) -> list[str] | None:
+    """Fingerprints of what the visible canvases show, taken from a screenshot of each.
+
+    Returns ``[]`` when the page has no visible canvas, and ``None`` when there is one that could not be captured, so the
+    caller can call a click "not verified" instead of "changed nothing".
+    """
+    try:
+        rects = tab.evaluate(_CANVAS_RECTS_JS)
+        if not rects:
+            return []
+        return [hashlib.sha1(tab.screenshot(clip=rect)).hexdigest() for rect in rects]
+    except Exception:  # noqa: BLE001 -- the page navigated, closed, or the capture failed
+        return None
+
 
 _EXTERNAL_SYMPTOM = re.compile(
     r"is not defined|Cannot read propert(?:y|ies) of undefined|is not a function|"
@@ -653,6 +678,7 @@ def _click_through(tab, steps: int, budget: float, failures: list, seen: list,
             before = tab.evaluate(_STATE_JS)
         except Exception:  # noqa: BLE001
             before = None
+        shots_before = _canvas_shots(tab)
         try:
             tab.mouse.click(nxt["x"], nxt["y"])
             tab.wait_for_timeout(150)
@@ -667,9 +693,16 @@ def _click_through(tab, steps: int, budget: float, failures: list, seen: list,
             did_something = tab.evaluate(_STATE_JS) != before or len(effects) > effects_before
         except Exception:  # noqa: BLE001 -- the click navigated away: that is a change
             did_something = True
+        unsure = False
+        if not did_something and shots_before != []:   # a canvas is on the page: compare what it shows
+            shots_after = _canvas_shots(tab) if shots_before is not None else None
+            if shots_before is None or shots_after is None:
+                unsure = True
+            else:
+                did_something = shots_after != shots_before
         if did_something:
             changed += 1
-        elif nxt.get("committal"):
+        elif nxt.get("committal") and not unsure:
             idle.append(f"{nxt['label']}" + (f" \"{nxt['text']}\"" if nxt["text"] else ""))
         if tab.url.split("#")[0] != start:
             break
@@ -911,6 +944,7 @@ def _web_worker(root: Path, page: str, timeout: float, deny, out: dict,
                     is_select = str(control["label"]).startswith("select")
                     state_js = _STATE_NO_VALUES_JS if is_select else _STATE_JS
                     before = tab.evaluate(state_js)
+                    shots_before = _canvas_shots(tab)
                     effects_before = len(effects)
                     if is_select:
                         # Choose another entry; if that is not possible, a click is all there is.
@@ -929,16 +963,31 @@ def _web_worker(root: Path, page: str, timeout: float, deny, out: dict,
                         after = None
                     described = (f"({control['label']}"
                                  + (f" \"{control['text']}\"" if control['text'] else "") + ")")
-                    changed = 0 if after == before else 1
+                    same = after == before
+                    canvas_unsure = False
+                    if same and shots_before != []:
+                        # A canvas is on the page and its readback may be blank (WebGL): compare what it shows.
+                        shots_after = _canvas_shots(tab) if shots_before is not None else None
+                        if shots_before is None or shots_after is None:
+                            canvas_unsure = True
+                        elif shots_after != shots_before:
+                            same = False
+                    changed = 0 if same else 1
                     undecided = False   # a control that may do nothing by design; judged after the click-through
-                    if after == before and dialogs:
+                    if same and dialogs:
                         warnings.append(f"the first control opened a popup: \"{dialogs[0]}\"")
-                    elif after == before and len(effects) > effects_before:
+                    elif same and len(effects) > effects_before:
                         changed = 1     # a download, a file chooser or a new tab is something happening
-                    elif after == before and control.get("committal", True):
+                    elif same and canvas_unsure:
+                        # Not "changed nothing": the pixels could not be compared, so the click is neither failed nor passed.
+                        warnings.append(
+                            f"clicking the first control {described} could not be judged, because the page draws to a "
+                            "canvas that could not be compared before and after the click; whether it did anything is "
+                            "NOT verified. Look at a screenshot taken after the click to see")
+                    elif same and control.get("committal", True):
                         # A button that must act, and nothing happened: the page is not working.
                         failures.append(f"clicking the first control {described} changed nothing on the page")
-                    elif after == before:
+                    elif same:
                         undecided = True
                     if after is not None and click_steps > 0:
                         _, more, idle = _click_through(
