@@ -1238,7 +1238,11 @@ def _save_session(C, S) -> None:
         path = C._session_path(name)
         _save_session_file(path, _session_data(C, S, _read_session_file(path)))
         return
-    saved = checked(S, name, lambda previous: _session_data(C, S, previous))
+    # This module's reader and writer, looked up at call time, so the file
+    # access stays in one place here.
+    saved = checked(S, name, lambda previous: _session_data(C, S, previous),
+                    read=lambda path: _read_session_file(path),
+                    write=lambda path, data: _save_session_file(path, data))
     if saved != name:
         # Another program (the CLI) saved this chat since it was opened here;
         # this copy went to a new name, with a new id, rather than overwrite
