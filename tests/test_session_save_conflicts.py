@@ -74,9 +74,10 @@ def test_a_save_after_another_program_saved_goes_to_a_new_name(sessions):
     assert fork["forked_from"] == "work" and fork["id"] != "a" * 32
     assert cli.S.name == "work-2"
     assert "saved as 'work-2'" in _OUT[0].getvalue()
-    # Later saves go on in the copy, without forking again.
+    # Later saves go on in the copy, without forking again, and keep it marked.
     cli._save_active_session()
     assert not (sessions / "work-3.json").exists()
+    assert _load(sessions, "work-2")["forked_from"] == "work"
 
 
 def test_a_file_from_before_revisions_still_saves(sessions):

@@ -596,6 +596,8 @@ def write_session_checked(session, name, build):
         return fork
     data = build(previous)
     data["revision"] = current + 1
+    if previous.get("forked_from") and "forked_from" not in data:
+        data["forked_from"] = previous["forked_from"]  # a copy stays marked as one
     save_session_file(path, data)
     session.file_revision = (name, current + 1)
     return name
