@@ -56,7 +56,7 @@ test('interrupt stops token streaming and the server confirms it', async ({ page
  * wireSocket must register onopen/onerror and a store must hold the flag, or
  * the status bar goes on reading "ready" over a dead socket. */
 test('a dead WebSocket is surfaced in the UI', async ({ page }) => {
-  await page.route('**/ws', (r) => r.abort('failed'))
+  await page.route('**/ws*', (r) => r.abort('failed'))
   await page.goto('/', { waitUntil: 'domcontentloaded' })
   await page.waitForTimeout(4000)
   expect(await page.locator('body').innerText())
@@ -68,7 +68,7 @@ test('a dead WebSocket is surfaced in the UI', async ({ page }) => {
  * isStreaming first - so a dropped send has to say so, or the composer stays
  * locked against every later send until a reload. */
 test('sending with no socket warns instead of spinning forever', async ({ page }) => {
-  await page.route('**/ws', (r) => r.abort('failed'))
+  await page.route('**/ws*', (r) => r.abort('failed'))
   await page.goto('/', { waitUntil: 'domcontentloaded' })
   await page.waitForTimeout(3000)
   await composer(page).fill('This must not vanish silently.')

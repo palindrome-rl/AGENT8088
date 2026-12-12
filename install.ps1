@@ -21,6 +21,11 @@ param(
     [switch]$SkipLibreOffice,
     [switch]$WithMem0,
     [switch]$SkipMem0,
+    # Semantic memory recall needs Ollama. Installed and stopped: started either
+    # way. Missing: interactive installs ask, -WithOllama installs it unasked,
+    # -SkipOllama never does (also AGENT8088_INSTALL_OLLAMA=1/0).
+    [switch]$WithOllama,
+    [switch]$SkipOllama,
     [string]$Branch = $(if ($env:AGENT8088_BRANCH) { $env:AGENT8088_BRANCH } else { "AGENT8088-v1.4" }),
     [string]$Agent8088Home = $(if ($env:AGENT8088_HOME) { $env:AGENT8088_HOME } else { "$env:LOCALAPPDATA\agent8088" }),
     [string]$InstallDir = "",
@@ -269,6 +274,7 @@ if ($env:AGENT8088_TIMEOUT_SCALE -match '^\d+$' -and [int]$env:AGENT8088_TIMEOUT
 
 $TOllamaCheck = 15  * $TimeoutScale   # nothing, local - instant unless the daemon is wedged
 $TOllamaPull  = 600 * $TimeoutScale   # 274 MB embedding model
+$TOllamaInstall = 1200 * $TimeoutScale # ~1 GB Ollama download, opt-in
 $TNpm         = 300 * $TimeoutScale   # 142 small packages, mostly round-trips
 $TChromium    = 600 * $TimeoutScale   # ~150 MB browser download
 $TOcrModels   = 600 * $TimeoutScale   # OCR detection + recognition models
@@ -1185,6 +1191,8 @@ function Get-InstallerInvocation {
     if ($SkipLibreOffice) { $arguments += " -SkipLibreOffice" }
     if ($WithMem0) { $arguments += " -WithMem0" }
     if ($SkipMem0) { $arguments += " -SkipMem0" }
+    if ($WithOllama) { $arguments += " -WithOllama" }
+    if ($SkipOllama) { $arguments += " -SkipOllama" }
     if ($ForTerminalBootstrap) { $arguments += " -TerminalBootstrap" }
 
     if ($PreferLocalScript -and -not $InstallerSourceUrl -and $PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
@@ -3144,13 +3152,128 @@ function Install-CodeReview {
     }
 }
 
+# Semantic recall: "on", "off" (keyword-only), or "" before this stage runs.
+$script:SemanticRecall = ""
+
+# Whether to install Ollama when it is missing. Ollama is ~1 GB and runs as a
+# background service, so it is never installed unasked: the interactive answer
+# defaults to no and an unattended install skips it unless told otherwise.
+function Read-OllamaConsent {
+    if ($WithOllama -and $SkipOllama) {
+        throw "-WithOllama and -SkipOllama cannot be used together."
+    }
+    if ($WithOllama) { return $true }
+    if ($SkipOllama) { return $false }
+    if ($env:AGENT8088_INSTALL_OLLAMA -match '^(1|y|yes|true)$') { return $true }
+    if ($env:AGENT8088_INSTALL_OLLAMA -match '^(0|n|no|false)$') { return $false }
+    $runningInCI = $env:CI -match '^(1|y|yes|true)$'
+    if ($NonInteractive -or $runningInCI) { return $false }
+
+    Write-Host ""
+    Write-Host "    Memory recall works by keywords. With Ollama it also finds memories by"
+    Write-Host "    meaning, using the $EmbedModel embedding model (274 MB)."
+    Write-Host "    Ollama is about 1 GB and runs in the background." -ForegroundColor Gray
+    Write-Host "    You can add it later with: agent8088 --embeddings-setup" -ForegroundColor Gray
+    $rawAnswer = Read-Host "Install Ollama for semantic recall? [y/N]"
+    $answer = if ($null -eq $rawAnswer) { "" } else { $rawAnswer.Trim().ToLowerInvariant() }
+    return ($answer -in @("y", "yes"))
+}
+
+# The ollama binary, including the default per-user install folder, which a
+# winget install does not add to this session's PATH.
+function Find-OllamaExecutable {
+    $command = Get-Command ollama -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($command) { return $command.Source }
+    $candidate = Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"
+    if (Test-Path -LiteralPath $candidate) { return $candidate }
+    return $null
+}
+
+function Install-Ollama {
+    $winget = Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if (-not $winget) {
+        Write-Warn "WinGet not found - cannot install Ollama automatically."
+        return $false
+    }
+    Write-Info "Installing Ollama (about 1 GB)..."
+    $result = Invoke-WithTimeout -FilePath $winget.Source `
+        -Arguments @(
+            "install", "--id", "Ollama.Ollama", "--exact", "--source", "winget",
+            "--accept-source-agreements", "--accept-package-agreements", "--disable-interactivity"
+        ) `
+        -TimeoutSec $TOllamaInstall -CaptureOutput -Activity "Downloading and installing Ollama"
+    if (Find-OllamaExecutable) {
+        Write-Success "Ollama installed"
+        return $true
+    }
+    $reason = if ($result.TimedOut) { "timed out after $TOllamaInstall seconds" } else { "WinGet exit $($result.ExitCode)" }
+    Write-Warn "Ollama install did not complete ($reason)."
+    return $false
+}
+
+# `ollama list` answers only when the daemon on :11434 is up.
+function Test-OllamaDaemon {
+    param([string]$Ollama)
+    $probe = Invoke-WithTimeout -FilePath $Ollama -Arguments @("list") `
+        -TimeoutSec $TOllamaCheck -CaptureOutput
+    return ($probe.ExitCode -eq 0)
+}
+
+# Start an installed Ollama that is not running. Started with Start-Process,
+# not Invoke-WithTimeout: the daemon must outlive this installer and must not
+# hold the pipes Invoke-WithTimeout waits on.
+function Start-OllamaDaemon {
+    param([string]$Ollama)
+    if (Test-OllamaDaemon -Ollama $Ollama) { return $true }
+    Write-Info "Ollama is installed but not running - starting it..."
+    $app = Join-Path (Split-Path -Parent $Ollama) "ollama app.exe"
+    try {
+        if (Test-Path -LiteralPath $app) {
+            Start-Process -FilePath $app -WindowStyle Hidden | Out-Null
+        } else {
+            Start-Process -FilePath $Ollama -ArgumentList "serve" -WindowStyle Hidden | Out-Null
+        }
+    } catch {
+        Write-Warn "Could not start Ollama: $($_.Exception.Message)"
+        return $false
+    }
+    for ($i = 0; $i -lt 30; $i++) {
+        if (Test-OllamaDaemon -Ollama $Ollama) {
+            Write-Success "Ollama started"
+            return $true
+        }
+        Start-Sleep -Seconds 1
+    }
+    return $false
+}
+
 function Install-Embedding-Model {
-    $ollama = Get-Command ollama -ErrorAction SilentlyContinue
-    if (-not $ollama) {
-        # A cloud provider serves /embeddings itself, so there is nothing to pull.
-        Write-Info "Ollama not found - memory will embed through your configured provider"
+    $script:SemanticRecall = "off"
+    $ollamaPath = Find-OllamaExecutable
+    if (-not $ollamaPath) {
+        if (-not (Read-OllamaConsent)) {
+            Write-Info "Ollama not installed - memory recall will use keyword search."
+            Register-SkippedStage -Label "Semantic recall (Ollama)" `
+                -Reason "Ollama is not installed (optional)" `
+                -Fix "agent8088 --embeddings-setup, or rerun with -WithOllama"
+            return
+        }
+        if (-not (Install-Ollama)) {
+            Register-SkippedStage -Label "Semantic recall (Ollama)" `
+                -Reason "Ollama install did not complete" `
+                -Fix "install Ollama from https://ollama.com/download, then: agent8088 --embeddings-setup"
+            return
+        }
+        $ollamaPath = Find-OllamaExecutable
+    }
+    if (-not (Start-OllamaDaemon -Ollama $ollamaPath)) {
+        Register-SkippedStage -Label "Semantic recall (Ollama)" `
+            -Reason "Ollama is installed but did not start" `
+            -Fix "start Ollama (or run: ollama serve), then: agent8088 --embeddings-setup"
         return
     }
+    $ollama = [pscustomobject]@{ Source = $ollamaPath }
     # `ollama list` talks to the daemon on :11434. It answers instantly when that
     # daemon is healthy and never when it is wedged, which is why a local call is
     # guarded at all.
@@ -3161,6 +3284,7 @@ function Install-Embedding-Model {
         $installed = $true
     }
     if ($installed) {
+        $script:SemanticRecall = "on"
         Write-Success "Embedding model $EmbedModel already present"
         return
     }
@@ -3175,6 +3299,7 @@ function Install-Embedding-Model {
     }
     if ($pullResult.ExitCode -eq 0 -and $verifyModel.ExitCode -eq 0 -and `
         $verifyModel.Output -match "(?m)^$([regex]::Escape($EmbedModel))") {
+        $script:SemanticRecall = "on"
         Write-Success "Embedding model $EmbedModel installed and verified"
     } else {
         $modelFailure = if ($pullResult.ExitCode -eq 0) {
@@ -3185,7 +3310,7 @@ function Install-Embedding-Model {
         Write-StageWarning -Result $modelFailure -TimeoutSec $TOllamaPull `
             -What "Embedding model $EmbedModel" `
             -Consequence "memory recall will use keyword search only" `
-            -Fix "ollama pull $EmbedModel"
+            -Fix "agent8088 --embeddings-setup"
     }
 }
 
@@ -3531,6 +3656,11 @@ function Verify-Install {
     } else {
         Write-Host "  Memory:   native SQLite (rerun with -WithMem0 to add the mem0 engine)"
     }
+    if ($script:SemanticRecall -eq "on") {
+        Write-Host "  Recall:   keywords + meaning ($EmbedModel on Ollama)"
+    } elseif ($script:SemanticRecall -eq "off") {
+        Write-Host "  Recall:   keywords only (agent8088 --embeddings-setup adds Ollama for meaning)"
+    }
     if ($script:RepositoryInstalled) {
         Write-Host "  Repos:    repository_read ready (bounded repository overviews)"
     } else {
@@ -3651,6 +3781,11 @@ if ($WithMem0 -and $SkipMem0) {
     Set-InstallerExitStatus -ExitCode 1
     return
 }
+if ($WithOllama -and $SkipOllama) {
+    Write-Err "-WithOllama and -SkipOllama cannot be used together."
+    Set-InstallerExitStatus -ExitCode 1
+    return
+}
 if (-not (Test-DiskSpace)) {
     Write-Info "Installation stopped. Free the required disk space, then run the installer again."
     Set-InstallerExitStatus -ExitCode 1
@@ -3662,7 +3797,7 @@ Show-AdministratorWarningIfNeeded
 Start-InstallLog
 if (-not $env:AGENT8088_TIMEOUT_SCALE -and (Test-SlowConnection)) {
     Write-Warn "Slow connection detected - doubling all download timeouts."
-    $TOllamaPull *= 2; $TNpm *= 2; $TChromium *= 2; $TDownload *= 2; $TPip *= 2; $TOcrModels *= 2
+    $TOllamaPull *= 2; $TOllamaInstall *= 2; $TNpm *= 2; $TChromium *= 2; $TDownload *= 2; $TPip *= 2; $TOcrModels *= 2
     $TCoreInstall *= 2; $TVenv *= 2; $TUvBoot *= 2; $TExtract *= 2; $TSandboxSetup *= 2
 }
 # Wrapped so an unexpected exception (e.g. Install-Deps's throw, or any
