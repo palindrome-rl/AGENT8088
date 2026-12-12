@@ -234,10 +234,14 @@ def _strict_camel(token: str) -> bool:
 
 # snake_case made of words and small numbers: test_delete_returns_404_for_missing_note, max_hp_stat_2, get_active_idx_v2.
 # At least two real words (letters, three or more), and every other piece a word or a number of up to four digits.
-_SNAKE_PIECE_RE = re.compile(r"[a-z]+|[0-9]{1,4}")
+_SNAKE_PIECE_RE = re.compile(r"[a-z]+[0-9]{0,2}|[0-9]{1,4}")
 
 
 def _snake_case(token: str) -> bool:
+    # Upper-case constants follow the same rule (SAVE10_THRESHOLD_CENTS, MAX_RETRIES_3): seen in a shop page whose
+    # discount threshold constant was reported as a credential in clear text. Mixed case is not accepted here.
+    if token.isupper():
+        token = token.lower()
     if len(token) > 80 or "_" not in token or not re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+", token):
         return False
     pieces = token.split("_")
