@@ -767,6 +767,70 @@ def _wrong_place_failure(command: str, result: str, written) -> bool:
             and not _is_check_run(command))
 
 
+def _and_segments(command: str) -> list[tuple[str, bool]] | None:
+    """The `&&` steps of a command, each with whether it pipes outside quotes; None for `;`, `||` or a lone `&`."""
+    segments, current, quote, piped, i = [], [], "", False, 0
+    while i < len(command):
+        ch = command[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif command.startswith("&&", i):
+            segments.append(("".join(current).strip(), piped))
+            current, piped, i = [], False, i + 2
+            continue
+        elif command.startswith("||", i) or ch in ";&\r\n`":
+            return None
+        elif ch == "|":
+            piped = True
+        current.append(ch)
+        i += 1
+    if quote:
+        return None
+    segments.append(("".join(current).strip(), piped))
+    return segments
+
+
+def _file_grep_count(segment: str) -> bool:
+    """`grep -c PATTERN FILE...`: a count of lines in files, which exits 1 when it counts none."""
+    try:
+        words = shlex.split(segment)
+    except ValueError:
+        return False
+    if not words or PurePath(words[0]).name not in {"grep", "egrep", "fgrep"}:
+        return False
+    flags = [w for w in words[1:] if w.startswith("-")]
+    operands = [w for w in words[1:] if not w.startswith("-")]
+    counts = any(w == "--count" or (not w.startswith("--") and "c" in w[1:]) for w in flags)
+    # -e/-f take the pattern as a flag argument; keep the rule to the plain form.
+    return counts and len(operands) >= 2 and not any(w in {"-e", "-f", "--regexp", "--file"} for w in flags)
+
+
+def _zero_count_stop(command: str, result: str) -> bool:
+    """An `&&` chain that stopped only because a file grep counted no matching lines.
+
+    grep exits 1 when nothing matches, so `npm run build && node app.js && grep -c 'require(' app.js` ends with
+    status 1 after the build and the run both passed. Seen in a test run: the count was the expected 0, the failure
+    stayed "the latest check" to the end and a correct build was reported not verified. Only a count read from files
+    qualifies: a count of a piped check (`npm test | grep -c passing`) printing 0 can mean the check never passed."""
+    text = str(result or "")
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not _OUTPUT_WRAPPER.fullmatch(ln.strip())]
+    if len(lines) < 2 or lines[-2] != "0" or not re.fullmatch(r"Command exited with status 1\.?", lines[-1]):
+        return False
+    if _TRACEBACK.search(text) or re.search(r"^\s*(?:npm\s+)?(?:ERR!|Error:)", text, re.MULTILINE):
+        return False
+    segments = _and_segments(str(command or ""))
+    if not segments or len(segments) < 2:
+        return False
+    counts = [not piped and _file_grep_count(step) for step, piped in segments]
+    # A grep -c fed by a pipe could be counting a check's output; then the 0 is not read from a file.
+    piped_counts = any(piped and "grep" in step and re.search(r"\s(?:-\w*c\w*|--count)\b", step)
+                       for step, piped in segments)
+    return any(counts) and not piped_counts
+
+
 # A lone `&` (cmd.exe's "then run this too", not `&&`, `2>&1` or `>&`) outside quotes.
 _LONE_AMPERSAND = re.compile(r"(?<![&>])&(?![&>0-9])")
 _DIAGNOSTIC_PROGRAMS = frozenset({"dir", "ls", "type", "cat", "echo", "pwd", "where", "which",
@@ -1348,7 +1412,8 @@ class TrajectoryState:
                 and (_is_check_run(command) or _runs_a_written_file(command, written_now))
                 and not probe_only
                 and not _SANDBOX_BLOCKED.search(str(result))
-                and not _wrong_place_failure(command, result, written_now)):
+                and not _wrong_place_failure(command, result, written_now)
+                and not _zero_count_stop(command, result)):
             self.data["check_failing"] = True
             what = (_command_core(command) or operation["tool"]).strip().replace("\n", " ")[:100]
             self.data["failing_check"] = _text(f"{what} -> {operation['result']}")[:200]
