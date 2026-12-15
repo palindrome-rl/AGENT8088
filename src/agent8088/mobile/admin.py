@@ -10,7 +10,7 @@ user-only files in the bridge home:
     bridge-runtime.json   {"pid", "admin_port", "admin_key", "mobile_port", ...}
                           (how `--stop` finds the running bridge)
 
-The wire contract is docs/CONTRACT-V4-SECURE.md, section D.
+The wire contract is docs/mobile/CONTRACT-V4-SECURE.md, section D.
 """
 from __future__ import annotations
 
@@ -486,7 +486,7 @@ function render(s){
   $("computer").textContent=s.name?("Computer: "+s.name):"This computer";
   var fp=(s.fingerprint||"").slice(0,16).toUpperCase().replace(/(.{4})(?=.)/g,"$1 ");
   $("fp").textContent=fp?fp+" …":"–";
-  $("version").textContent="Agent8088 Desktop bridge "+s.version+", port "+s.port;
+  $("version").textContent="Agent8088 mobile bridge "+s.version+", port "+s.port;
   var e=s.engine||{},et=$("engine");et.textContent="";
   if(e.found){et.appendChild(document.createTextNode(e.path+(e.version?"  ("+e.version+")":"")));
     if(e.restart_required)et.appendChild(el("div","small","Restart the bridge to use this location."));}

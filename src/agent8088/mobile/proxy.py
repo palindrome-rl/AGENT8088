@@ -18,7 +18,7 @@ WebSocket upgrades are spliced both ways untouched. The Host header is
 rewritten to the loopback target and any browser Origin header is dropped
 (native apps send none; the engine admits origin-less clients by design).
 
-The wire contract is docs/CONTRACT.md and docs/CONTRACT-V4-SECURE.md.
+The wire contract is docs/mobile/CONTRACT.md and docs/mobile/CONTRACT-V4-SECURE.md.
 """
 from __future__ import annotations
 
@@ -566,7 +566,7 @@ class MobileProxy:
             self.security.revoke(device["id"])
             return 200, {"ok": True}
         if self.hub is None:
-            return 404, {"error": "this desktop app has no agent hub"}
+            return 404, {"error": "this bridge has no agent hub"}
         if path in ("/hub/sync", "/hub/events"):
             if self.sync is None:
                 return 404, {"error": "sync is not available"}
@@ -639,7 +639,7 @@ class MobileProxy:
         if path == "/a" or path.startswith("/a/"):
             agent_id, _, tail = path[3:].partition("/")
             if self.hub is None:
-                raise _Reply(404, "this desktop app has no agent hub")
+                raise _Reply(404, "this bridge has no agent hub")
             return self._agent_port(agent_id), "/" + tail
         if self.hub is None:
             return self.upstream_port, path

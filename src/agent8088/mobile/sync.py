@@ -10,7 +10,7 @@ Model lists are the union of what the engine says and what the provider's own
 made only for a provider that needs none, or whose address is on this computer
 or the local network.
 
-The wire contract is docs/CONTRACT-V4-SECURE.md, section C.
+The wire contract is docs/mobile/CONTRACT-V4-SECURE.md, section C.
 """
 from __future__ import annotations
 
@@ -72,7 +72,7 @@ def read_models_directly(base_url: str, timeout: float = DIRECT_TIMEOUT) -> list
             return None
         url = base_url.rstrip("/") + "/models"
         request = urllib.request.Request(url, headers={"Accept": "application/json",
-                                                       "User-Agent": "agent8088-desktop-bridge"})
+                                                       "User-Agent": "agent8088-mobile-bridge"})
         opener = _NO_PROXY_NO_REDIRECT if netinfo.is_local_host(parts.hostname) else _PLAIN_NO_REDIRECT
         with opener.open(request, timeout=timeout) as reply:
             if reply.status != 200:

@@ -1,0 +1,10 @@
+# What the Agent8088 mobile app relies on. A change to these files changes what
+# phones see, so the mobile team reviews it. Add the mobile team's GitHub
+# handle (or team) after each path once it is known.
+/docs/mobile/CONTRACT.md            @Imroze-FRT
+/docs/mobile/CONTRACT-V4-SECURE.md  @Imroze-FRT
+/docs/api/                          @Imroze-FRT
+/src/agent8088/mobile/proxy.py      @Imroze-FRT
+/src/agent8088/mobile/security.py   @Imroze-FRT
+/src/agent8088/mobile/sync.py       @Imroze-FRT
+/tests/fixtures/mobile_api_v1/      @Imroze-FRT

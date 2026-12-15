@@ -9,7 +9,7 @@ SHA-256 is kept. The pairing token lives in memory only, for two minutes, and
 works once. Nothing in this module logs a key or a token: log lines name a
 device by its `d_...` id.
 
-The wire contract is docs/CONTRACT-V4-SECURE.md.
+The wire contract is docs/mobile/CONTRACT-V4-SECURE.md.
 """
 from __future__ import annotations
 
@@ -94,7 +94,7 @@ def _make_certificate(cert_path: Path, key_path: Path) -> None:
         dns_name = "agent8088-bridge"
     key = ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, (host[:60] or "agent8088-bridge")),
-                         x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Agent8088 Desktop bridge")])
+                         x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Agent8088 mobile bridge")])
     now = datetime.datetime.now(datetime.timezone.utc)
     try:
         san = x509.SubjectAlternativeName([x509.DNSName(dns_name)])

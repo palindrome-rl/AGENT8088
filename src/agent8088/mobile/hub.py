@@ -1,6 +1,6 @@
 """Several agents on one computer.
 
-The hub keeps a registry of agents (`agents.json` in the desktop home) and owns
+The hub keeps a registry of agents (`agents.json` in the bridge home) and owns
 one Agent8088 engine process per agent. The engine itself is unchanged: every
 agent is simply its own `agent8088 --web` process with its own workspace
 (config.txt, key store, tasks) and its own AGENT8088_HOME (chats, memory, logs).
@@ -13,11 +13,11 @@ agent is simply its own `agent8088 --web` process with its own workspace
     agents/<id>/engine.log            that engine's output
     agents/.trash/                    deleted agents (moved, never erased)
 
-The default agent `main` is the engine the desktop app has always started: the
-workspace from state.json, the user's normal engine home, the `--port` port.
+The default agent `main` is the engine `agent8088 --mobile` starts: the
+folder it was started in and the user's normal engine home.
 
-The wire contract (what the phone sends and receives) is docs/CONTRACT.md;
-pairing, device keys and /hub/sync are in docs/CONTRACT-V4-SECURE.md.
+The wire contract (what the phone sends and receives) is docs/mobile/CONTRACT.md;
+pairing, device keys and /hub/sync are in docs/mobile/CONTRACT-V4-SECURE.md.
 """
 from __future__ import annotations
 
@@ -380,9 +380,20 @@ class Hub:
         return self.agent_dir(agent.id) / "workspace"
 
     def config_path_of(self, agent: ManagedAgent) -> Path:
-        if agent.is_default and os.environ.get("AGENT8088_CONFIG"):
+        if not agent.is_default:
+            return self.workspace_of(agent) / "config.txt"
+        # The default engine finds its config the engine's own way:
+        # AGENT8088_CONFIG, then config.txt in its folder, then the user's.
+        if os.environ.get("AGENT8088_CONFIG"):
             return Path(os.environ["AGENT8088_CONFIG"]).expanduser()
-        return self.workspace_of(agent) / "config.txt"
+        local = self.workspace_of(agent) / "config.txt"
+        if local.is_file():
+            return local
+        for candidate in (Path.home() / ".agent8088" / "config.txt",
+                          Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "agent8088" / "config.txt"):
+            if candidate.is_file():
+                return candidate
+        return local
 
     def home_of(self, agent: ManagedAgent) -> Path | None:
         return None if agent.is_default else self.agent_dir(agent.id) / "home"
@@ -772,7 +783,7 @@ class Hub:
         agent = self._get(agent_id)
         if not self.ensure_running(agent, wait):
             if self._closing:
-                raise HubError(503, "the desktop app is shutting down")
+                raise HubError(503, "the mobile bridge is shutting down")
             if agent.state == "starting":
                 raise HubError(504, "the agent's engine is still starting; try again shortly")
             raise HubError(502, agent.error or "the agent's engine did not start")

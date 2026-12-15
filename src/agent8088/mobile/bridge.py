@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from . import env
 from .admin import AdminServer, EngineState
-from .mobile import MobileProxy
+from .proxy import MobileProxy
 from .security import BridgeSecurity
 from .sync import SyncService
 

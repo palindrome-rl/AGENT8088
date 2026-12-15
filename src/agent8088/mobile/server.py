@@ -1,4 +1,4 @@
-"""Manage the Agent8088 web-server and gateway processes."""
+"""Run `agent8088 --web` engine processes for the bridge and the hub."""
 from __future__ import annotations
 
 import json
@@ -6,7 +6,6 @@ import os
 import socket
 import subprocess
 import sys
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -78,7 +77,7 @@ class AgentServer:
 
     `extra_env` / `drop_env` adjust the child's environment (the hub uses them
     to give every extra agent its own AGENT8088_HOME), `log_path` moves the
-    engine log, `label` names the engine in desktop.log.
+    engine log, `label` names the engine in mobile.log.
     """
 
     def __init__(self, exe: str, workspace: Path, port: int | None = None, *,
@@ -88,7 +87,6 @@ class AgentServer:
         self.workspace = Path(workspace)
         self.port = port or free_port()
         self.proc: subprocess.Popen | None = None
-        self.gateway_proc: subprocess.Popen | None = None
         self.extra_env = dict(extra_env or {})
         self.drop_env = tuple(drop_env)
         self.log_path = Path(log_path) if log_path else None
@@ -181,83 +179,8 @@ class AgentServer:
         return False
 
     def stop(self) -> None:
-        self.stop_gateway()
         stop_process_tree(self.proc)
         if self._log_fh:
             self._log_fh.close()
             self._log_fh = None
         env.log(f"{self.label} stopped")
-
-    # --- messaging gateway (Slack / Discord / WhatsApp / Telegram / email) ---
-
-    def gateway_running(self) -> bool:
-        return self.gateway_proc is not None and self.gateway_proc.poll() is None
-
-    def start_gateway(self) -> bool:
-        if self.gateway_running():
-            return True
-        fh = (env.DESKTOP_HOME / "agent-gateway.log").open("ab")
-        self.gateway_proc = subprocess.Popen(
-            [self.exe, "--gateway"],
-            cwd=str(self.workspace),
-            stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-        )
-        env.log(f"gateway started (pid {self.gateway_proc.pid})")
-        return True
-
-    def stop_gateway(self) -> None:
-        if self.gateway_running():
-            stop_process_tree(self.gateway_proc)
-            env.log("gateway stopped")
-        self.gateway_proc = None
-
-    def run_doctor(self) -> str:
-        try:
-            out = subprocess.run([self.exe, "--doctor"], cwd=str(self.workspace),
-                                 capture_output=True, text=True, timeout=180)
-            return (out.stdout or "") + (out.stderr or "")
-        except Exception as e:  # noqa: BLE001
-            return f"doctor failed to run: {e}"
-
-
-class StatusWatcher(threading.Thread):
-    """Polls /api/status and fires callbacks on approval-pending / task-finished."""
-
-    def __init__(self, server: AgentServer, on_event, interval: float = 5.0):
-        super().__init__(daemon=True)
-        self.server = server
-        self.on_event = on_event
-        self.interval = interval
-        self._last: dict = {}
-        self._stop = threading.Event()
-
-    def stop(self):
-        self._stop.set()
-
-    def run(self):
-        while not self._stop.is_set():
-            status = self.server.api("/api/status") or {}
-            try:
-                self._diff(status)
-            except Exception:  # noqa: BLE001
-                pass
-            self._last = status
-            self._stop.wait(self.interval)
-
-    def _diff(self, status: dict):
-        def flag(d, *keys):
-            for k in keys:
-                v = d.get(k)
-                if v:
-                    return v
-            return None
-
-        pending_now = flag(status, "pending_approval", "approval_pending", "pending_approvals")
-        pending_before = flag(self._last, "pending_approval", "approval_pending", "pending_approvals")
-        if pending_now and not pending_before:
-            self.on_event("approval", "Agent8088 is waiting for your approval.")
-
-        busy_before = flag(self._last, "busy", "running", "task_running")
-        busy_now = flag(status, "busy", "running", "task_running")
-        if busy_before and not busy_now:
-            self.on_event("done", "Agent8088 finished its task.")

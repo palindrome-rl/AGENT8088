@@ -1,7 +1,19 @@
-"""Locate the Agent8088 engine, home dirs, and desktop-app state."""
+"""Where the mobile bridge keeps its state, how it logs, and which engine it runs.
+
+The bridge runs inside an Agent8088 install, so the engine is always the one it
+ships with. Its state (certificate, paired devices, extra agents, logs) lives
+in one folder, chosen in this order:
+
+1. ``AGENT8088_MOBILE_HOME`` (or the ``--mobile-home`` option)
+2. the folder of the standalone desktop bridge (``AGENT8088_DESKTOP_HOME``, else
+   ``~/.agent8088-desktop``) when it holds a bridge certificate, so phones that
+   paired with it keep working without pairing again
+3. ``<engine data folder>/mobile``
+"""
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -12,33 +24,55 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-DESKTOP_HOME = Path(os.environ.get("AGENT8088_DESKTOP_HOME", "~/.agent8088-desktop")).expanduser()
+_logger = logging.getLogger("agent8088.mobile")
+
+CERT_FILE = "bridge-cert.pem"
+
+
+def engine_data_dir() -> Path:
+    """The engine's own data folder (same rule as the engine's _agent_data_dir)."""
+    if os.environ.get("AGENT8088_HOME"):
+        return Path(os.environ["AGENT8088_HOME"]).expanduser()
+    if sys.platform == "win32":
+        return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "agent8088"
+    return Path.home() / ".agent8088"
+
+
+def _choose_home() -> Path:
+    explicit = os.environ.get("AGENT8088_MOBILE_HOME", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    standalone = Path(os.environ.get("AGENT8088_DESKTOP_HOME", "~/.agent8088-desktop")).expanduser()
+    if (standalone / CERT_FILE).is_file():
+        return standalone
+    return engine_data_dir() / "mobile"
+
+
+# Kept under the bridge's original name: every module refers to env.DESKTOP_HOME.
+DESKTOP_HOME = _choose_home()
 STATE_FILE = DESKTOP_HOME / "state.json"
-LOG_FILE = DESKTOP_HOME / "desktop.log"
+LOG_FILE = DESKTOP_HOME / "mobile.log"
 
 
 def set_home(path) -> None:
-    """Re-point the desktop home (state/logs). Used by the --home CLI flag,
-    which is more reliable than env-var inheritance across launchers."""
+    """Re-point the bridge's state folder (the --mobile-home option)."""
     global DESKTOP_HOME, STATE_FILE, LOG_FILE
     DESKTOP_HOME = Path(path).expanduser()
     STATE_FILE = DESKTOP_HOME / "state.json"
-    LOG_FILE = DESKTOP_HOME / "desktop.log"
-DEFAULT_WORKSPACE = Path("~/Agent8088Workspace").expanduser()
-AGENT_HOME = Path("~/.agent8088").expanduser()
-AGENT_REPO = "https://github.com/palindrome-rl/AGENT8088.git"
+    LOG_FILE = DESKTOP_HOME / "mobile.log"
 
 
 def log(msg: str) -> None:
-    """Append to desktop.log and echo to the console. Never raises: a log line
+    """Append to mobile.log and echo to the console. Never raises: a log line
     must not be able to break the request or shutdown it describes."""
     try:
         DESKTOP_HOME.mkdir(parents=True, exist_ok=True)
         with LOG_FILE.open("a", encoding="utf-8") as f:
-            f.write(msg.rstrip() + "\n")
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg.rstrip() + "\n")
     except OSError:
         pass
-    line = f"[agent8088-desktop] {msg}"
+    _logger.info(msg)
+    line = f"[mobile] {msg}"
     try:
         print(line, flush=True)
     except UnicodeEncodeError:
@@ -48,7 +82,7 @@ def log(msg: str) -> None:
         except Exception:  # noqa: BLE001
             pass
     except (OSError, ValueError):
-        pass  # no console (windowed build) or a closed stream
+        pass  # no console, or a closed stream
 
 
 _state_lock = threading.RLock()
@@ -108,14 +142,12 @@ def protect_private_file(path: Path) -> None:
         if who.returncode or not match:
             return
         icacls = system32 / "icacls.exe"
-        # Same two steps the engine uses for its own key store: grant this
-        # user Modify first, then cut the inherited entries.
+        # Grant this user Modify first, then cut the inherited entries; never
+        # cut them unless the grant is in place, or no one could read the file.
         for acl in (["/grant:r", f"*{match.group(0)}:(M)"], ["/inheritance:r"]):
             done = subprocess.run([str(icacls) if icacls.exists() else "icacls", str(path), *acl],
                                   capture_output=True, text=True, timeout=10, creationflags=flags)
             if done.returncode != 0:
-                # Never cut the inherited entries unless our own grant is in
-                # place: the file would end up readable by no one.
                 return
     except Exception:  # noqa: BLE001 - protection is an extra, never a reason to fail
         pass
@@ -155,169 +187,49 @@ def change_state(mutate) -> dict:
 
 
 # --------------------------------------------------------------------------
-# finding the Agent8088 engine (docs/CONTRACT-V4-SECURE.md, section E)
+# The engine: always the Agent8088 this bridge is part of
 # --------------------------------------------------------------------------
-
-ENGINE_ENV = "AGENT8088_BRIDGE_ENGINE"
-_EXE_NAMES = ("agent8088.exe", "agent8088") if os.name == "nt" else ("agent8088", "agent8088.exe")
-_VENV_DIRS = (".venv", "venv")
-_BIN_DIRS = ("Scripts", "bin")
-
 
 @dataclass
 class EngineLocation:
-    exe: str | None = None     # the executable, when found
-    how: str = ""              # config | env | beside | path | known
-    path: str = ""             # the folder (or executable) it was found from
-    error: str = ""            # why a configured location was not usable
+    exe: str | None = None     # the agent8088 launcher
+    how: str = ""              # "bundled"
+    path: str = ""             # the folder it is in
+    error: str = ""
 
     @property
     def found(self) -> bool:
         return self.exe is not None
 
 
-def _is_engine_file(path: Path) -> bool:
-    try:
-        return path.is_file() and path.name.lower() in ("agent8088", "agent8088.exe")
-    except OSError:
-        return False
-
-
-def engine_in_folder(folder: Path) -> Path | None:
-    """The agent8088 executable inside an install folder, or None.
-    Looked for in: the folder itself, its Scripts/bin, and its .venv/venv."""
-    folder = Path(folder)
-    spots = [folder]
-    spots += [folder / b for b in _BIN_DIRS]
-    spots += [folder / v / b for v in _VENV_DIRS for b in _BIN_DIRS]
-    for spot in spots:
-        for name in _EXE_NAMES:
-            candidate = spot / name
-            if _is_engine_file(candidate):
-                return candidate
-    return None
-
-
-def validate_engine_path(raw) -> tuple[Path | None, str]:
-    """(executable, "") for a folder or executable that is an Agent8088
-    install, else (None, a reason a person can act on)."""
-    if not isinstance(raw, str) or not raw.strip():
-        return None, "enter the folder where Agent8088 is installed"
-    text = raw.strip().strip('"').strip()
-    if "\x00" in text:
-        return None, "that is not a valid path"
-    try:
-        path = Path(os.path.expandvars(text)).expanduser()
-        if not path.is_absolute():
-            return None, "enter the full path of the folder (for example D:\\agent8088)"
-        if not path.exists():
-            return None, f"this folder does not exist: {path}"
-        if path.is_file():
-            if _is_engine_file(path):
-                return path, ""
-            return None, (f"{path.name} is not the Agent8088 program: choose the Agent8088 "
-                          "folder, or the file agent8088.exe inside it")
-        found = engine_in_folder(path)
-    except (OSError, ValueError) as e:
-        return None, f"that path could not be read: {e}"
-    if found is None:
-        return None, ("Agent8088 was not found in this folder: expected agent8088.exe in "
-                      f"{path}, in its Scripts folder, or in .venv\\Scripts (venv\\Scripts) inside it")
-    return found, ""
-
-
-def _known_locations() -> list[Path]:
-    spots = [AGENT_HOME / "venv", AGENT_HOME, Path("~/.local/bin").expanduser(),
-             Path("~/agent8088").expanduser(),
-             # where installers/install.ps1 and install.sh of the desktop app put the engine
-             DESKTOP_HOME / "venv", Path("~/.agent8088-desktop/venv").expanduser()]
-    for variable in ("LOCALAPPDATA", "APPDATA", "USERPROFILE"):
-        base = os.environ.get(variable)
-        if base:
-            spots.append(Path(base) / "agent8088")
-            spots.append(Path(base) / "Programs" / "agent8088")
-    return spots
+def find_agent_executable() -> str | None:
+    """The agent8088 launcher of this install: next to the running Python, else on PATH."""
+    names = ("agent8088.exe", "agent8088") if os.name == "nt" else ("agent8088",)
+    folder = Path(sys.executable).parent
+    for name in names:
+        candidate = folder / name
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which("agent8088")
 
 
 def find_engine() -> EngineLocation:
-    """Find the agent8088 CLI in the documented order. Never scans a drive."""
-    problem = ""
-    configured = load_state().get("engine_path")
-    if isinstance(configured, str) and configured.strip():
-        exe, reason = validate_engine_path(configured)
-        if exe is not None:
-            return EngineLocation(str(exe), "config", configured.strip())
-        problem = f"the saved Agent8088 location is no longer valid ({reason})"
-    from_env = os.environ.get(ENGINE_ENV, "").strip()
-    if from_env:
-        exe, reason = validate_engine_path(from_env)
-        if exe is not None:
-            return EngineLocation(str(exe), "env", from_env, problem)
-        problem = problem or f"{ENGINE_ENV} does not point at Agent8088 ({reason})"
-    try:
-        beside = Path(sys.executable).parent
-        for name in _EXE_NAMES:
-            if _is_engine_file(beside / name):
-                return EngineLocation(str(beside / name), "beside", str(beside), problem)
-    except (OSError, ValueError):
-        pass
-    try:
-        here = Path(__file__).resolve().parent
-        for folder in (here, *here.parents):
-            for venv in _VENV_DIRS:
-                for bin_dir in _BIN_DIRS:
-                    for name in _EXE_NAMES:
-                        candidate = folder / venv / bin_dir / name
-                        if _is_engine_file(candidate):
-                            return EngineLocation(str(candidate), "beside", str(folder), problem)
-    except (OSError, ValueError):
-        pass
-    on_path = shutil.which("agent8088")
-    if on_path:
-        return EngineLocation(on_path, "path", str(Path(on_path).parent), problem)
-    for spot in _known_locations():
-        try:
-            found = engine_in_folder(spot)
-        except OSError:
-            found = None
-        if found is not None:
-            return EngineLocation(str(found), "known", str(spot), problem)
-    return EngineLocation(None, "", "", problem or
-                          "Agent8088 was not found: set its folder on the pairing page")
+    exe = find_agent_executable()
+    if exe is None:
+        return EngineLocation(None, "", "", "the agent8088 launcher was not found next to this Python")
+    return EngineLocation(exe, "bundled", str(Path(exe).parent))
 
 
-def find_agent_executable() -> str | None:
-    """Find the agent8088 CLI (see find_engine for the order)."""
-    return find_engine().exe
+def validate_engine_path(raw) -> tuple[Path | None, str]:
+    """The engine is the one this bridge ships with; it cannot be pointed elsewhere."""
+    return None, "the mobile bridge always uses the Agent8088 it is part of"
 
 
-def agent_version(exe: str) -> str | None:
-    try:
-        out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=30)
-        return (out.stdout or out.stderr).strip() or None
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-
-
-def node_available() -> str | None:
-    node = shutil.which("node")
-    if not node:
-        return None
-    try:
-        out = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=15)
-        return out.stdout.strip() or None
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+def agent_version(exe: str | None = None) -> str:
+    from agent8088 import __version__
+    return f"agent8088 {__version__}"
 
 
 def workspace_dir() -> Path:
-    ws = load_state().get("workspace")
-    return Path(ws).expanduser() if ws else DEFAULT_WORKSPACE
-
-
-def is_onboarded() -> bool:
-    state = load_state()
-    if not state.get("onboarded"):
-        return False
-    ws = workspace_dir()
-    return (ws / "config.txt").exists()
+    """The default agent's working folder: where `agent8088 --mobile` was started."""
+    return Path.cwd()
