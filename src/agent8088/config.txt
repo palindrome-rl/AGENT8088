@@ -126,6 +126,7 @@ max_turns=400
 # always wins), or get rejected outright by a provider/model that does not
 # accept non-default sampling. Pin one provider without changing the rest:
 # provider.<name>.temperature=0.6
+# provider.<name>.temperature=omit   (send none: for models that reject a temperature)
 
 timeout_seconds=120
 # Tool schemas sent with each native function-calling request. `hybrid` is the

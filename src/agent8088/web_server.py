@@ -31,7 +31,32 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
+from agent8088 import __version__ as ENGINE_VERSION
 from agent8088 import secret_scan
+
+# Windows takes content types from the registry, where .js is often text/plain;
+# browsers then refuse the web UI's scripts and the page stays blank. Name the
+# types the UI needs before StaticFiles looks them up.
+import mimetypes as _mimetypes
+for _ext, _type in ((".js", "text/javascript"), (".mjs", "text/javascript"), (".css", "text/css"),
+                    (".svg", "image/svg+xml"), (".json", "application/json"), (".wasm", "application/wasm")):
+    _mimetypes.add_type(_type, _ext)
+
+# The web interface other clients (the mobile app, through the mobile bridge)
+# build on. Within a version, fields, messages and endpoints are only added,
+# never removed or renamed; each addition is listed in docs/api/CHANGELOG.md and
+# named in API_FEATURES so a client can tell what this engine supports.
+API_VERSION = 1
+API_FEATURES = (
+    "client_id",            # X-Agent8088-Client header / client_id / hello: a chat view per client
+    "session_updated",      # socket message when another client finished a turn in the viewed chat
+    "verdict",              # structured verdict on the answer message
+    "sessions_updated_at",  # epoch seconds in /api/sessions items
+)
+
+
+def _api_info() -> dict:
+    return {"version": API_VERSION, "engine_version": ENGINE_VERSION, "features": list(API_FEATURES)}
 
 log = logging.getLogger("agent8088.web")
 _SESSION_VIEW_LOCK = threading.Lock()
@@ -492,7 +517,14 @@ async def get_status(session_id: str = ""):
         # Which model actually answered the last call. fallback_for is set
         # ("prov:model") when the configured primary failed over to it.
         "model_served": _model_served(A),
+        "api": _api_info(),
     }
+
+
+@app.get("/api/version")
+async def get_version():
+    """Engine and API version, and the API features this engine supports."""
+    return _api_info()
 
 
 def _capability_rows():
@@ -1488,6 +1520,8 @@ async def list_sessions():
                     "message_count": len(data.get("messages", [])),
                     "updated": time.strftime("%Y-%m-%d %H:%M",
                                               time.localtime(path.stat().st_mtime)),
+                    # The same moment in seconds since 1970 (UTC), for clients in another time zone.
+                    "updated_at": path.stat().st_mtime,
                     "active": path.stem == _view(C).name,
                 })
             except (OSError, json.JSONDecodeError):
@@ -2795,7 +2829,7 @@ async def websocket_endpoint(ws: WebSocket):
                     _client_id.set(hello)
                     manager.clients[id(ws)] = hello
                 await ws.send_json({"type": "hello", "client_id": _client_id.get(),
-                                    "session_id": _sid(_view(C))})
+                                    "session_id": _sid(_view(C)), "api": _api_info()})
             elif msg_type in ("chat", "command"):
                 if _busy():
                     await ws.send_json({
@@ -3183,11 +3217,16 @@ async def _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C
         if answer.lstrip().startswith(_ERROR_ANSWER_PREFIXES):
             emit({"type": "error", "message": scrub_markup(answer.split("\n\nLatest tool result:", 1)[0])})
             return
-        emit({"type": "answer", "text": scrub_markup(answer),
-              "usage": {"seconds": elapsed, "tokens": tokens_ref[0],
-                        "context": C._estimate_context_pct(S)},
-              "rate_limit_status": A.current_rate_limit_status(
-                  C._active_provider_name())})
+        frame = {"type": "answer", "text": scrub_markup(answer),
+                 "usage": {"seconds": elapsed, "tokens": tokens_ref[0],
+                           "context": C._estimate_context_pct(S)},
+                 "rate_limit_status": A.current_rate_limit_status(
+                     C._active_provider_name())}
+        verdict = getattr(A, "LAST_VERDICT", None)
+        if isinstance(verdict, dict):
+            frame["verdict"] = {key: str(verdict.get(key) or "")
+                                for key in ("level", "reason", "assurance")}
+        emit(frame)
 
     # Run the agent in a thread to not block the event loop
     def _run():
@@ -3198,6 +3237,7 @@ async def _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C
             A._plan_on_step = _plan_on_step
             A._plan_on_escalation = _plan_on_escalation
             A._plan_on_approval = _plan_on_approval
+            A.LAST_VERDICT = None  # set again when this turn's answer is finished
             if getattr(S, "hold", False):
                 answer = A.reply_without_tools(
                     S.messages, kind="hold", trajectory_state=S.trajectory_state,

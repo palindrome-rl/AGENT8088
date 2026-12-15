@@ -4181,8 +4181,15 @@ def _length_retry_extra_body(provider_name: str) -> dict:
     return {"reasoning_effort": "none"}
 
 
-def _resolve_temperature(provider_name: str, temperature: float) -> float:
+_TEMPERATURE_OMIT = frozenset({"omit", "none", "off", "default"})
+
+
+def _resolve_temperature(provider_name: str, temperature: float | None) -> float | None:
     """provider.<name>.temperature overrides the session/global value.
+
+    ``omit`` (or ``none``/``off``/``default``) sends no temperature at all, for
+    models that reject any sampling value, so the provider's own default applies.
+    None means "send none".
 
     The session default (0.1) is sent on every request regardless of
     provider, which silently overrides a server's own tuned default (e.g.
@@ -4195,6 +4202,8 @@ def _resolve_temperature(provider_name: str, temperature: float) -> float:
     raw = str(profile.get("temperature") or "").strip()
     if not raw:
         return temperature
+    if raw.lower() in _TEMPERATURE_OMIT:
+        return None
     try:
         return float(raw)
     except ValueError:
@@ -4222,8 +4231,10 @@ def _create_completion(client, messages, tools, max_tokens=2000, system_prompt=N
             raise RuntimeError("LiteLLM provider selected; run `pip install litellm`.") from e
         kwargs = {
             "model": selected_model, "messages": full_messages, "max_tokens": max_tokens,
-            "temperature": temperature, "stream": on_token is not None, **penalties,
+            "stream": on_token is not None, **penalties,
         }
+        if temperature is not None:
+            kwargs["temperature"] = temperature
         if thinking == "length_retry" and not _skip_optional:
             # LiteLLM translates the native reasoning dial for its adapters.
             # Provider-specific wire fields remain in extra_body instead.
@@ -4295,9 +4306,10 @@ def _create_completion(client, messages, tools, max_tokens=2000, system_prompt=N
         return _build_response("".join(collected), tool_chunks, finish_reason,
                                "".join(collected_reasoning))
     request_options = dict(
-        model=selected_model, messages=full_messages, max_tokens=max_tokens,
-        temperature=temperature, **penalties,
+        model=selected_model, messages=full_messages, max_tokens=max_tokens, **penalties,
     )
+    if temperature is not None:
+        request_options["temperature"] = temperature
     if timeout is not None:
         request_options["timeout"] = timeout
     if _native_tools_enabled(tools, provider_name):
@@ -24685,6 +24697,22 @@ def _removed_start_files_note(trajectory) -> str:
             f"removed or moved ({names}).")
 
 
+# The verdict of the last finished answer, for clients that want it as data rather than parsing the notes
+# (web_server adds it to the answer message). None until an answer is finished; callers reset it per turn.
+LAST_VERDICT: dict | None = None
+
+
+def _remember_verdict(trajectory, level: str, why: str) -> None:
+    global LAST_VERDICT
+    LAST_VERDICT = {
+        # "verified", "partly_verified", "not_verified", "could_not_verify", or "" when nothing was changed
+        "level": level.lower().replace(" ", "_"),
+        "reason": why,
+        # Evidence after the last change: "tested", "exercised", "inspected", "unchecked", "failed" or "".
+        "assurance": (trajectory.assurance() or "") if trajectory is not None else "",
+    }
+
+
 def _with_task_notes(answer: str, trajectory, *, read_only: bool = False, model_reply: str | None = None) -> str:
     """The controller's end-of-run notes, on every way a run can finish: an
     unverified change, the task-state review, and where any writes landed.
@@ -24753,9 +24781,10 @@ def _with_task_notes(answer: str, trajectory, *, read_only: bool = False, model_
         notes.append(location_note)
     for note in notes:
         answer += f"\n\n{note}"
+    level, why = _verdict(trajectory, model_reply)
+    _remember_verdict(trajectory, level, why)
     if not NOT_VERIFIED_HEADLINE or answer.startswith("NOT VERIFIED:"):
         return answer
-    level, why = _verdict(trajectory, model_reply)
     if level == "NOT VERIFIED":
         # The one level that goes above the reply: something is wrong, and a reader must see it first.
         return f"NOT VERIFIED: {why}. Details are in the notes at the end.\n\n" + answer
