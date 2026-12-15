@@ -10787,7 +10787,27 @@ def main():
                         help="with --prompt-file: load this saved session first and continue it")
     parser.add_argument("--eval", action="store_true",
                         help="eval mode: leave out the steps that cannot change what a run leaves on disk")
+    parser.add_argument("--mobile", action="store_true",
+                        help="start mobile access: the engine plus the TLS bridge the Agent8088 mobile app pairs with")
+    parser.add_argument("--mobile-port", type=int, default=8188, metavar="PORT",
+                        help="port phones connect to with --mobile (default 8188)")
+    parser.add_argument("--mobile-home", default=None, metavar="DIR",
+                        help="folder for the mobile bridge's certificate, paired phones and extra agents")
+    parser.add_argument("--mobile-interface", default=None, metavar="IP",
+                        help="network address the pairing code offers first; remembered")
+    parser.add_argument("--mobile-stop", action="store_true",
+                        help="stop a running `agent8088 --mobile`, then exit")
     args = parser.parse_args()
+    if args.mobile_stop or args.mobile:
+        # The bridge process runs no tools itself: each engine it starts is an
+        # ordinary `agent8088 --web` process that does its own setup.
+        from agent8088.mobile import run as mobile_run
+        if args.mobile_home:
+            from agent8088.mobile import env as mobile_env
+            mobile_env.set_home(args.mobile_home)
+        if args.mobile_stop:
+            return mobile_run.stop_running()
+        return mobile_run.run(port=args.mobile_port, interface=args.mobile_interface)
     if args.eval:
         A.set_run_mode("eval")
 
