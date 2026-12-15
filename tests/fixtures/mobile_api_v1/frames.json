@@ -1,0 +1,337 @@
+[
+ {
+  "type": "spin",
+  "message": "thinking...",
+  "elapsed": 0.1954653263092041,
+  "tokens": 0,
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "spin",
+  "message": "thinking...",
+  "elapsed": 0.19948101043701172,
+  "tokens": 0,
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "tool_calls",
+  "calls": [
+   {
+    "name": "write_file",
+    "args": {
+     "filename": "hello.txt",
+     "content": "hi from the phone"
+    }
+   }
+  ],
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "tool_start",
+  "name": "write_file",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "spin",
+  "message": "running write_file...",
+  "elapsed": 0.21787238121032715,
+  "tokens": 0,
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "tool_result",
+  "name": "write_file",
+  "result": "ESCALATION_REQUEST\u001fedit\u001fnew_file\u001f/work/ws/hello.txt\u001fTool 'write_file' requires write_text access, which is blocked in readonly mode.",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "escalation",
+  "tool_name": "write_file",
+  "change_type": "new_file",
+  "description": "ESCALATION_REQUEST\u001fedit\u001fnew_file\u001f/work/ws/hello.txt\u001fTool 'write_file' requires write_text access, which is blocked in readonly mode.",
+  "id": "esc-1794695408923-140074389200448",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "spin",
+  "message": "thinking...",
+  "elapsed": 0.22298979759216309,
+  "tokens": 0,
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "tool_calls",
+  "calls": [
+   {
+    "name": "write_file",
+    "args": {
+     "filename": "hello.txt",
+     "content": "hi from the phone"
+    }
+   }
+  ],
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "tool_start",
+  "name": "write_file",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "spin",
+  "message": "running write_file...",
+  "elapsed": 0.22988605499267578,
+  "tokens": 0,
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "tool_result",
+  "name": "write_file",
+  "result": "Wrote 17 bytes to /work/ws/hello.txt",
+  "diff": {
+   "file": "/work/ws/hello.txt",
+   "added": 1,
+   "removed": 0,
+   "lines": [
+    {
+     "text": "hi from the phone",
+     "tone": "add"
+    }
+   ],
+   "truncated": false
+  },
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "spin",
+  "message": "thinking...",
+  "elapsed": 0.23316335678100586,
+  "tokens": 0,
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "token",
+  "kind": "content",
+  "delta": "done: Tool result (write_file):\n",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "token",
+  "kind": "content",
+  "delta": "Wrote 17 bytes to /work/ws/he",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "token",
+  "kind": "content",
+  "delta": "arness/run_fixtures/ws/hello.txt",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "spin",
+  "message": "thinking...",
+  "elapsed": 0.24698233604431152,
+  "tokens": 96,
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "token",
+  "kind": "content",
+  "delta": "done: Tool result (write_file):\n",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "token",
+  "kind": "content",
+  "delta": "Wrote 17 bytes to /work/ws/he",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "token",
+  "kind": "content",
+  "delta": "arness/run_fixtures/ws/hello.txt",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "answer",
+  "text": "done: Tool result (write_file):\nWrote 17 bytes to /work/ws/hello.txt\n\nVerification note: changes were made, but no fresh automated verification evidence was recorded.",
+  "usage": {
+   "seconds": 0.29509639739990234,
+   "tokens": 192,
+   "context": 2
+  },
+  "rate_limit_status": null,
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "session_saved",
+  "name": "fixture-chat",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "turn_complete",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "spin",
+  "message": "thinking...",
+  "elapsed": 0.0031197071075439453,
+  "tokens": 0,
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "spin",
+  "message": "thinking...",
+  "elapsed": 0.004167795181274414,
+  "tokens": 0,
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "token",
+  "kind": "content",
+  "delta": "The capita",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "token",
+  "kind": "content",
+  "delta": "l of Franc",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "token",
+  "kind": "content",
+  "delta": "e is Paris",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "token",
+  "kind": "content",
+  "delta": ".",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "answer",
+  "text": "The capital of France is Paris.\n\nVerification note: changes were made, but no fresh automated verification evidence was recorded.",
+  "usage": {
+   "seconds": 0.05400681495666504,
+   "tokens": 31,
+   "context": 2
+  },
+  "rate_limit_status": null,
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "session_saved",
+  "name": "fixture-chat",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "turn_complete",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "spin",
+  "message": "thinking...",
+  "elapsed": 0.003279447555541992,
+  "tokens": 0,
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "spin",
+  "message": "thinking...",
+  "elapsed": 0.004204750061035156,
+  "tokens": 0,
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "tool_calls",
+  "calls": [
+   {
+    "name": "write_file",
+    "args": {
+     "filename": "second.txt",
+     "content": "nope"
+    }
+   }
+  ],
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "tool_start",
+  "name": "write_file",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "spin",
+  "message": "running write_file...",
+  "elapsed": 0.012725353240966797,
+  "tokens": 0,
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "tool_result",
+  "name": "write_file",
+  "result": "ESCALATION_REQUEST\u001fedit\u001fnew_file\u001f/work/ws/second.txt\u001fTool 'write_file' requires write_text access, which is blocked in readonly mode.",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "escalation",
+  "tool_name": "write_file",
+  "change_type": "new_file",
+  "description": "ESCALATION_REQUEST\u001fedit\u001fnew_file\u001f/work/ws/second.txt\u001fTool 'write_file' requires write_text access, which is blocked in readonly mode.",
+  "id": "esc-1794695409074-140074387640224",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "spin",
+  "message": "thinking...",
+  "elapsed": 0.015731096267700195,
+  "tokens": 0,
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "token",
+  "kind": "content",
+  "delta": "not done: ",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "token",
+  "kind": "content",
+  "delta": "the action",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "token",
+  "kind": "content",
+  "delta": " was denie",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "token",
+  "kind": "content",
+  "delta": "d",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "answer",
+  "text": "not done: the action was denied\n\nVerification note: changes were made, but no fresh automated verification evidence was recorded.",
+  "usage": {
+   "seconds": 0.06727719306945801,
+   "tokens": 31,
+   "context": 2
+  },
+  "rate_limit_status": null,
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "session_saved",
+  "name": "fixture-chat",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ },
+ {
+  "type": "turn_complete",
+  "session_id": "ab3bccd05e724f21907783e6527d96e8"
+ }
+]

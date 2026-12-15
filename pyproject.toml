@@ -63,6 +63,12 @@ dependencies = [
     # mode and both installers resolve dependencies from this file.
     "fastapi>=0.115.0,<1",
     "uvicorn[standard]>=0.34.0,<1",
+    # `agent8088 --mobile`: the bridge's pinned TLS certificate and the pairing
+    # QR code. Core so every install can pair a phone with no extra step:
+    # cryptography already arrives through other dependencies, and qrcode is a
+    # small pure-Python package.
+    "cryptography>=41",
+    "qrcode>=7,<9",
 ]
 
 [project.optional-dependencies]
