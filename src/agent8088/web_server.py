@@ -866,7 +866,10 @@ def _start_durable_task(task_id: str) -> None:
 async def list_tasks(include_cancelled: bool = False):
     store = _task_store()
     try:
-        return [_task_view(task) for task in store.list(include_cancelled=include_cancelled)]
+        # A task whose worker is gone is shown as paused (resumable, with the
+        # error), never as still running.
+        return [_task_view(store.recover_if_stale(task))
+                for task in store.list(include_cancelled=include_cancelled)]
     finally:
         store.close()
 
@@ -879,6 +882,7 @@ async def get_task(task_id: str):
             task = store.resolve(task_id)
         except KeyError:
             return _error(f"task not found: {task_id}", 404)
+        task = store.recover_if_stale(task)
         return _task_view(task, store.recent_operations(task["id"]))
     finally:
         store.close()

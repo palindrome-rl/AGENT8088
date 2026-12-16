@@ -15683,6 +15683,9 @@ def _windows_task_script(identifier: str, task: str) -> Path:
         f"Set-Location -LiteralPath '{cwd}'\n"
         # No operator is present for a scheduled run — see cron_mode.
         "$env:AGENT8088_UNATTENDED = '1'\n"
+        + "".join(f"$env:{name} = '{value.replace(chr(39), chr(39) * 2)}'\n"
+                  for name, value in _schedule_env().items())
+        +
         f"$prompt = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{prompt}'))\n"
         f"$prompt | & '{agent}'\n"
     )
@@ -15699,7 +15702,37 @@ def _schedule_isolation_active() -> bool:
     means: record the schedule in the home-local registry and say plainly
     that nothing was registered with the OS.
     """
-    return bool(os.environ.get("AGENT8088_HOME"))
+    return bool(os.environ.get("AGENT8088_HOME")) and not _system_schedules_for_home()
+
+
+def _system_schedules_for_home() -> bool:
+    """An agent with a home of its own that still schedules for real.
+
+    The mobile bridge runs every extra agent with its own AGENT8088_HOME. That
+    is not a scratch home, but it made every schedule such an agent added a
+    home-local record that nothing ever ran. The bridge sets
+    AGENT8088_SYSTEM_SCHEDULES=1 for them: the schedule is registered with the
+    OS and the scheduled run is started with this agent's own home."""
+    return bool(os.environ.get("AGENT8088_HOME")) and os.environ.get("AGENT8088_SYSTEM_SCHEDULES") == "1"
+
+
+def _schedule_env() -> dict:
+    """The variables a scheduled run needs to be this same agent: its home and
+    its config, when they were set. Empty for the default home."""
+    if not _system_schedules_for_home():
+        return {}
+    return {name: os.environ[name] for name in ("AGENT8088_HOME", "AGENT8088_CONFIG")
+            if os.environ.get(name)}
+
+
+def _cron_line_is_ours(line: str) -> bool:
+    """A crontab entry this agent added. Agents with a home of their own share
+    the user's crontab, so each lists and removes only the entries started
+    with its own home; the default agent only those started without one."""
+    home = _schedule_env().get("AGENT8088_HOME")
+    if home:
+        return f"AGENT8088_HOME={shlex.quote(home)} ".replace("%", r"\%") in line
+    return "AGENT8088_HOME=" not in line
 
 
 def _exec_windows_cron(action: str, schedule: str = "", task: str = "",
@@ -15721,8 +15754,11 @@ def _exec_windows_cron(action: str, schedule: str = "", task: str = "",
             schedule_args = _windows_schedule_args(fields or [])
         except ValueError as exc:
             return f"Unsupported Windows schedule ({exc})."
+        # An agent with a home of its own gets ids of its own, so two agents
+        # scheduling the same task in the same folder do not replace each other.
+        home = _schedule_env().get("AGENT8088_HOME", "")
         identifier = hashlib.sha256(
-            f"{schedule}\0{task}\0{SHELL_CWD}".encode("utf-8")
+            (f"{schedule}\0{task}\0{SHELL_CWD}" + (f"\0{home}" if home else "")).encode("utf-8")
         ).hexdigest()[:16]
         task_name = f"{_WINDOWS_TASK_PREFIX}{identifier}"
         try:
@@ -15936,17 +15972,19 @@ def _exec_cron(args: dict) -> str:
         current, error = read_crontab()
         if error:
             return error
-        entries = [line for line in current.splitlines() if _CRON_MARKER in line]
+        entries = [line for line in current.splitlines()
+                   if _CRON_MARKER in line and _cron_line_is_ours(line)]
         return "\n".join(entries) or "No scheduled tasks."
 
     if action == "add":
         agent = shutil.which("agent8088") or "agent8088"
+        own_env = "".join(f"{name}={shlex.quote(value)} " for name, value in _schedule_env().items())
         # AGENT8088_UNATTENDED tells the engine there is no operator to answer an
         # approval prompt, so gated actions resolve from cron_mode instead of
         # emitting an ESCALATION_REQUEST nobody will ever see.
         entry = (f"{schedule} cd {shlex.quote(str(_scheduled_task_cwd()))} && "
                  f"printf '%s\\n' {shlex.quote(task)} | "
-                 f"AGENT8088_UNATTENDED=1 {shlex.quote(agent)} {_CRON_MARKER}")
+                 f"{own_env}AGENT8088_UNATTENDED=1 {shlex.quote(agent)} {_CRON_MARKER}")
         # Cron parses percent signs before the shell, including quoted ones.
         entry = entry.replace("%", r"\%")
         current, error = read_crontab()
@@ -15964,7 +16002,7 @@ def _exec_cron(args: dict) -> str:
             return error
         payload = "\n".join(
             line for line in current.splitlines()
-            if _cron_entry_task(line) != task
+            if _cron_entry_task(line) != task or not _cron_line_is_ours(line)
         )
         if payload:
             payload += "\n"

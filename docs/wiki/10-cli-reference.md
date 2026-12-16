@@ -344,6 +344,7 @@ message — otherwise `/help` would be a free channel for flooding the gateway.
 |---|---|
 | `AGENT8088_CONFIG` | Config file path (`/nonexistent` forces packaged defaults) |
 | `AGENT8088_HOME` | Data directory |
+| `AGENT8088_SYSTEM_SCHEDULES` | `1` with `AGENT8088_HOME`: schedules are registered with the OS and run with that home (set by `--mobile` for extra agents) |
 | `AGENT8088_CLI_ANYTHING_HOME` | Optional override for the isolated CLI-Anything runtime directory |
 | `AGENT8088_PROVIDER` | Active provider |
 | `AGENT8088_PERMISSION` | Starting permission mode (`readonly` or `full-auto`; `plan-only` falls back to `readonly`) |
