@@ -21,7 +21,7 @@ import time
 import urllib.parse
 import uuid
 from functools import wraps
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -52,6 +52,7 @@ API_FEATURES = (
     "session_updated",      # socket message when another client finished a turn in the viewed chat
     "verdict",              # structured verdict on the answer message
     "sessions_updated_at",  # epoch seconds in /api/sessions items
+    "turn_resume",          # hello "resume": a turn outlives its socket; frames carry seq; catch-up
 )
 
 
@@ -2713,6 +2714,117 @@ async def toggle_audit(body: dict):
 
 # === WebSocket for streaming chat ===
 
+# --- Turns that outlive their socket (API feature "turn_resume") ---
+# A named client that says {"type":"hello","resume":true} keeps its chat turns
+# running when its socket closes; a phone app is suspended, and its socket
+# dropped, within a minute. Every frame of such a turn carries "seq", counted
+# per client, and is held so the client's next socket can ask for the frames
+# after the last seq it saw ({"type":"hello","resume":true,"after_seq":N}).
+# Only the client's latest turn is held, until _HELD_SECONDS after it ends.
+_HELD_FRAMES = 20000
+_HELD_SECONDS = 600
+_client_seq: dict[str, int] = {}
+_relays: dict[str, "_TurnRelay"] = {}
+
+
+class _TurnRelay:
+    """The numbered, held frames of one client's chat turn and the socket
+    they currently go to (None while the client is away). Used on the event
+    loop only."""
+
+    def __init__(self, client: str, session_id: str, ws, interrupt):
+        self.client = client
+        self.session_id = session_id
+        self.ws = ws
+        self.interrupt = interrupt
+        self.frames: deque = deque(maxlen=_HELD_FRAMES)
+        self.done = False
+        self.finished_at = 0.0
+
+    async def send(self, event: dict) -> None:
+        seq = _client_seq.get(self.client, 0) + 1
+        _client_seq[self.client] = seq
+        event["seq"] = seq
+        self.frames.append(event)
+        ws = self.ws
+        if ws is None:
+            return
+        try:
+            await ws.send_json(event)
+        except Exception:
+            # Gone: the frame stays held for the client's next socket.
+            if self.ws is ws:
+                self.ws = None
+
+    def finish(self) -> None:
+        self.done = True
+        self.finished_at = time.time()
+
+    def attach(self, ws) -> None:
+        """Send the rest of the turn to ws: its frames, its Stop and its
+        approval and plan prompts."""
+        self.ws = ws
+        _turn_interrupts[id(ws)] = self.interrupt
+        for store in (_pending_approvals, _pending_plan_approvals):
+            for entry in list(store.values()):
+                if entry.get("relay") is self:
+                    entry["owner"] = id(ws)
+
+
+def _prune_relays() -> None:
+    cutoff = time.time() - _HELD_SECONDS
+    for client, relay in list(_relays.items()):
+        if relay.done and relay.finished_at < cutoff:
+            _relays.pop(client, None)
+
+
+def _resume_state(client: str, after_seq) -> tuple[dict, "_TurnRelay | None"]:
+    """What the hello reply tells a resuming client, and the turn whose held
+    frames after after_seq it is sent (None: nothing to send).
+
+    "held" is false when some frames after after_seq are no longer held (too
+    old, or numbered before an engine restart): the client reloads the chat."""
+    _prune_relays()
+    relay = _relays.get(client)
+    last = _client_seq.get(client, 0)
+    info = {"seq": last, "held": False, "running": bool(relay and not relay.done),
+            "session_id": relay.session_id if relay else ""}
+    if isinstance(after_seq, bool) or not isinstance(after_seq, int) or not 0 <= after_seq <= last:
+        return info, None
+    if relay is None or not relay.frames:
+        info["held"] = after_seq == last
+        return info, None
+    if after_seq < relay.frames[0]["seq"] - 1:
+        return info, None
+    info["held"] = True
+    return info, relay
+
+
+async def _replay_and_attach(relay: "_TurnRelay", ws, after_seq: int) -> None:
+    """Send the held frames after after_seq, then the rest of the turn as it
+    happens. Frames the turn sends during the replay are picked up by the
+    loop; attaching happens with nothing left unsent, so none is lost."""
+    sent = after_seq
+    while True:
+        pending = [frame for frame in list(relay.frames) if frame["seq"] > sent]
+        if not pending:
+            break
+        for frame in pending:
+            await ws.send_json(frame)
+            sent = frame["seq"]
+    if not relay.done:
+        relay.attach(ws)
+
+
+async def _turn_send(ws, msg: dict, event: dict) -> None:
+    """A frame of this turn: through its relay when it has one."""
+    relay = msg.get("_relay")
+    if relay is not None:
+        await relay.send(event)
+    else:
+        await ws.send_json(event)
+
+
 class _ConnectionManager:
     """Track active WebSocket connections and the client each belongs to."""
     def __init__(self):
@@ -2797,6 +2909,8 @@ async def websocket_endpoint(ws: WebSocket):
     # unread in the socket for the whole turn - the stop button did nothing and
     # an approval could not release the turn that was waiting on it.
     turn: asyncio.Task | None = None
+    # Set by hello "resume": this socket's chat turns keep running after it closes.
+    keep_turns = False
 
     def _busy() -> bool:
         return turn is not None and not turn.done()
@@ -2810,11 +2924,20 @@ async def websocket_endpoint(ws: WebSocket):
             pass
         await manager.notify_viewers(session_id, ws)
 
+    async def _relay_turn_complete(relay, session_id):
+        await relay.send({"type": "turn_complete", "session_id": session_id})
+        relay.finish()
+        await manager.notify_viewers(session_id, relay.ws or ws)
+
     def _turn_finished(done: asyncio.Task, msg: dict):
         nonlocal turn
         if turn is done:
             turn = None
-        asyncio.create_task(_notify_turn_complete(msg.get("_session_id", "")))
+        relay = msg.get("_relay")
+        if relay is not None:
+            asyncio.create_task(_relay_turn_complete(relay, msg.get("_session_id", "")))
+        else:
+            asyncio.create_task(_notify_turn_complete(msg.get("_session_id", "")))
 
     try:
         while True:
@@ -2828,8 +2951,15 @@ async def websocket_endpoint(ws: WebSocket):
                 if hello and not _busy():
                     _client_id.set(hello)
                     manager.clients[id(ws)] = hello
-                await ws.send_json({"type": "hello", "client_id": _client_id.get(),
-                                    "session_id": _sid(_view(C)), "api": _api_info()})
+                reply = {"type": "hello", "client_id": _client_id.get(),
+                         "session_id": _sid(_view(C)), "api": _api_info()}
+                resumed = None
+                if msg.get("resume") is True and _client_id.get():
+                    keep_turns = True
+                    reply["resume"], resumed = _resume_state(_client_id.get(), msg.get("after_seq"))
+                await ws.send_json(reply)
+                if resumed is not None:
+                    await _replay_and_attach(resumed, ws, msg["after_seq"])
             elif msg_type in ("chat", "command"):
                 if _busy():
                     await ws.send_json({
@@ -2839,6 +2969,7 @@ async def websocket_endpoint(ws: WebSocket):
                     })
                     continue
                 handler = _handle_chat if msg_type == "chat" else _handle_command
+                msg["_keep"] = keep_turns
                 turn = asyncio.create_task(_run_turn(handler, ws, msg, A, C))
                 turn.add_done_callback(lambda done, msg=msg: _turn_finished(done, msg))
             elif msg_type == "interrupt":
@@ -2858,15 +2989,25 @@ async def websocket_endpoint(ws: WebSocket):
                     entry["mode"] = msg.get("mode", "")
                     entry["event"].set()
     except WebSocketDisconnect:
-        manager.disconnect(ws)
-        # Only this socket's turn: closing one tab used to stop another's.
-        _interrupt_turn_of(ws)   # let the orphaned turn wind itself down
-        _fail_pending_waits(owner=id(ws))
+        _socket_closed(ws, keep_turns)
     except Exception as exc:
         log.error("WebSocket error: %s", exc)
-        manager.disconnect(ws)
-        _interrupt_turn_of(ws)
-        _fail_pending_waits(owner=id(ws))
+        _socket_closed(ws, keep_turns)
+
+
+def _socket_closed(ws, keep_turns: bool) -> None:
+    manager.disconnect(ws)
+    for relay in list(_relays.values()):
+        if relay.ws is ws:
+            relay.ws = None
+    if keep_turns:
+        # The turn goes on, its frames held, and its prompts wait (up to their
+        # usual time) for the client's next socket.
+        _fail_pending_waits(owner=id(ws), keep_relayed=True)
+        return
+    # Only this socket's turn: closing one tab used to stop another's.
+    _interrupt_turn_of(ws)   # let the orphaned turn wind itself down
+    _fail_pending_waits(owner=id(ws))
 
 
 async def _run_turn(handler, ws: WebSocket, msg: dict, A, C) -> None:
@@ -2878,8 +3019,8 @@ async def _run_turn(handler, ws: WebSocket, msg: dict, A, C) -> None:
     except Exception as exc:
         log.exception("turn failed")
         try:
-            await ws.send_json({"type": "error", "message": scrub_markup(str(exc)),
-                                "session_id": msg.get("_session_id", "")})
+            await _turn_send(ws, msg, {"type": "error", "message": scrub_markup(str(exc)),
+                                       "session_id": msg.get("_session_id", "")})
         except Exception:
             pass
 
@@ -2917,13 +3058,16 @@ def _interrupt_turn_of(ws) -> None:
         event.set()
 
 
-def _fail_pending_waits(owner=None):
+def _fail_pending_waits(owner=None, keep_relayed=False):
     """On WS disconnect, release that socket's waiting escalation/plan prompts
-    as denied (every socket's when owner is None)."""
+    as denied (every socket's when owner is None). keep_relayed leaves the
+    prompts of a turn that outlives its socket waiting for the next one."""
     for store, deny in ((_pending_approvals, lambda e: e.setdefault("approved", False)),
                         (_pending_plan_approvals, lambda e: e.__setitem__("mode", ""))):
         for key, entry in list(store.items()):
             if owner is not None and entry.get("owner", owner) != owner:
+                continue
+            if keep_relayed and entry.get("relay") is not None and not entry["relay"].done:
                 continue
             deny(entry)
             entry["event"].set()
@@ -2959,19 +3103,32 @@ async def _handle_chat(ws: WebSocket, msg: dict, A, C):
     _running.update(session=S, id=msg["_session_id"])
     interrupt = threading.Event()
     _turn_interrupts[id(ws)] = interrupt
+    relay = None
+    if msg.get("_keep") and _client_id.get():
+        _prune_relays()
+        relay = _relays[_client_id.get()] = _TurnRelay(_client_id.get(), msg["_session_id"], ws, interrupt)
+        msg["_relay"] = relay
     handed_off = [False]  # set the moment the agent thread owns the lock
     try:
         # Advisory only: the turn runs either way. Same scan as the CLI's do_chat.
         notice = _credential_notice(text, msg["_session_id"])
         if notice:
-            await ws.send_json(notice)
-        await _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C, S)
+            await _turn_send(ws, msg, notice)
+        await _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C, S,
+                                  **({"relay": relay} if relay else {}))
     finally:
         if not handed_off[0]:
-            if _turn_interrupts.get(id(ws)) is interrupt:
-                _turn_interrupts.pop(id(ws), None)
+            _drop_interrupt(interrupt)
             _running.clear()
             _TURN_LOCK.release()
+
+
+def _drop_interrupt(interrupt) -> None:
+    """Unregister a finished turn's Stop from every socket it was given to
+    (the one that started it, and any a resumed client attached)."""
+    for key, event in list(_turn_interrupts.items()):
+        if event is interrupt:
+            _turn_interrupts.pop(key, None)
 
 
 def _credential_notice(text: str, session_id: str):
@@ -3023,7 +3180,7 @@ def _record_turn_trace(C, S, query, trace, elapsed, interrupted=False):
             S.trace_path = ""
 
 
-async def _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C, S):
+async def _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C, S, relay=None):
     """The turn itself, under _TURN_LOCK. Once its thread starts, that thread
     owns the lock (handed_off[0] is True) and releases it when the turn ends.
     Every event carries session_id (the turn's chat), and every write goes to
@@ -3095,7 +3252,8 @@ async def _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C
 
     def emit(event: dict):
         event["session_id"] = session_id
-        asyncio.run_coroutine_threadsafe(ws.send_json(event), loop)
+        # Through the relay of a turn that outlives its socket (numbered and held).
+        asyncio.run_coroutine_threadsafe(relay.send(event) if relay else ws.send_json(event), loop)
 
     def spin(msg_str):
         elapsed = time.time() - turn_start
@@ -3162,7 +3320,7 @@ async def _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C
                  "description": scrub_markup(result)[:1000], "id": esc_id,
                  "session_id": session_id}
         entry = {"event": threading.Event(), "approved": False, "session_scope": False,
-                 "owner": id(ws), "session_id": session_id, "frame": frame}
+                 "owner": id(ws), "session_id": session_id, "frame": frame, "relay": relay}
         _pending_approvals[esc_id] = entry
         emit(dict(frame))
         entry["event"].wait(timeout=ESCALATION_WAIT_SECONDS)
@@ -3204,7 +3362,7 @@ async def _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C
         frame = {"type": "plan_approval", "plan": escalation_text[:2000], "id": plan_id,
                  "session_id": session_id, "source": "reply" if source == "reply" else "tool"}
         entry = {"event": threading.Event(), "mode": "", "owner": id(ws),
-                 "session_id": session_id, "frame": frame}
+                 "session_id": session_id, "frame": frame, "relay": relay}
         _pending_plan_approvals[plan_id] = entry
         emit(dict(frame))
         entry["event"].wait(timeout=PLAN_APPROVAL_WAIT_SECONDS)
@@ -3292,8 +3450,7 @@ async def _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C
             A._plan_on_step = None
             A._plan_on_escalation = None
             A._plan_on_approval = None
-            if _turn_interrupts.get(id(ws)) is interrupt:
-                _turn_interrupts.pop(id(ws), None)
+            _drop_interrupt(interrupt)
             _running.clear()
             _TURN_LOCK.release()
 
