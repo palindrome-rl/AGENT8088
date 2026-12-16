@@ -99,3 +99,16 @@ def test_cli_task_delete_uses_the_short_id_and_refuses_a_live_task(env):
 
     assert _rows(path, done) == [0, 0, 0]
     assert all(_rows(path, live))
+
+
+def test_a_crashed_task_is_listed_as_paused_not_running(env):
+    """Claimed by this server process, but no worker of it runs the task."""
+    client, store, _path = env
+    task_id = store.create("crashed", ".", [{"role": "user", "content": "crashed"}])
+    assert store.claim(task_id)
+
+    listed = {task["id"]: task for task in client.get("/api/tasks").json()}[task_id]
+    assert listed["state"] == "paused"
+    assert listed["worker_active"] is False
+    assert listed["error"] == "process interrupted"
+    assert client.get(f"/api/tasks/{task_id}").json()["state"] == "paused"

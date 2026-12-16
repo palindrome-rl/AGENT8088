@@ -113,3 +113,74 @@ def test_isolated_home_remove_deletes_from_local_store(scratch_home, monkeypatch
     assert "Removed" in result
     assert "to be removed" not in (scratch_home / "crontab").read_text(encoding="utf-8")
     assert calls == []
+
+class _Ok:
+    returncode = 0
+    stdout = ""
+    stderr = ""
+
+
+def test_an_agent_home_with_system_schedules_registers_with_its_home(scratch_home, monkeypatch):
+    """The mobile bridge's extra agents have their own home; their schedules
+    used to be recorded there and never run."""
+    if sys.platform == "win32":
+        pytest.skip("POSIX crontab path")
+    monkeypatch.setenv("AGENT8088_SYSTEM_SCHEDULES", "1")
+    monkeypatch.delenv("AGENT8088_CONFIG", raising=False)
+    written = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd == ["crontab", "-"]:
+            written.append(kwargs["input"])
+        return _Ok()
+
+    monkeypatch.setattr(E.subprocess, "run", fake_run)
+    result = E._exec_cron({"action": "add", "schedule": "0 9 * * *", "task": "daily check"})
+    assert result == "Scheduled: 0 9 * * *"
+    assert f"AGENT8088_HOME={scratch_home} AGENT8088_UNATTENDED=1" in written[0]
+    assert not (scratch_home / "crontab").exists()
+
+
+def test_each_agent_lists_and_removes_only_its_own_cron_entries(scratch_home, monkeypatch):
+    if sys.platform == "win32":
+        pytest.skip("POSIX crontab path")
+    monkeypatch.setenv("AGENT8088_SYSTEM_SCHEDULES", "1")
+    monkeypatch.delenv("AGENT8088_CONFIG", raising=False)
+    mine = (f"0 9 * * * cd /w && printf '\\%s\\n' report | AGENT8088_HOME={scratch_home} "
+            "AGENT8088_UNATTENDED=1 agent8088 # agent8088")
+    other = ("0 9 * * * cd /w && printf '\\%s\\n' report | AGENT8088_HOME=/other "
+             "AGENT8088_UNATTENDED=1 agent8088 # agent8088")
+    default = "0 9 * * * cd /w && printf '\\%s\\n' report | AGENT8088_UNATTENDED=1 agent8088 # agent8088"
+    crontab = {"text": "\n".join([mine, other, default]) + "\n"}
+
+    def fake_run(cmd, **kwargs):
+        result = _Ok()
+        if cmd == ["crontab", "-l"]:
+            result.stdout = crontab["text"]
+        elif cmd == ["crontab", "-"]:
+            crontab["text"] = kwargs["input"]
+        return result
+
+    monkeypatch.setattr(E.subprocess, "run", fake_run)
+    assert E._exec_cron({"action": "list"}) == mine
+    assert E._exec_cron({"action": "remove", "task": "report"}) == "Removed."
+    assert crontab["text"].splitlines() == [other, default]
+    monkeypatch.delenv("AGENT8088_HOME")
+    assert E._exec_cron({"action": "list"}) == default
+
+
+def test_windows_script_of_an_agent_home_starts_the_run_with_that_home(scratch_home, monkeypatch):
+    monkeypatch.setenv("AGENT8088_SYSTEM_SCHEDULES", "1")
+    monkeypatch.setenv("AGENT8088_CONFIG", str(scratch_home / "it's" / "config.txt"))
+    script = E._windows_task_script("0123456789abcdef", "daily check").read_text(encoding="utf-8")
+    assert f"$env:AGENT8088_HOME = '{scratch_home}'" in script
+    assert "it''s" in script  # quoted for PowerShell
+    assert script.index("AGENT8088_HOME") < script.index("$prompt |")
+
+
+def test_a_scratch_home_still_records_only(scratch_home, monkeypatch):
+    monkeypatch.delenv("AGENT8088_SYSTEM_SCHEDULES", raising=False)
+    assert E._schedule_isolation_active()
+    assert E._schedule_env() == {}
+    monkeypatch.setenv("AGENT8088_SYSTEM_SCHEDULES", "1")
+    assert not E._schedule_isolation_active()

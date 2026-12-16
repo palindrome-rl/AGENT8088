@@ -3549,7 +3549,7 @@ def cmd_task(rest):
     parts = (rest or "").strip().split(None, 1)
     action = parts[0].lower() if parts else "list"
     if action in {"list", "status"}:
-        rows = store.list()
+        rows = [store.recover_if_stale(row) for row in store.list()]
         if not rows:
             console.print("[dim]No durable tasks.[/dim]")
         for row in rows:

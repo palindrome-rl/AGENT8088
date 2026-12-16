@@ -553,6 +553,7 @@ model's answers, so `cat config.txt` cannot exfiltrate them.
 |---|---|
 | `AGENT8088_CONFIG` | Override the config path. |
 | `AGENT8088_HOME` | Override the data directory. |
+| `AGENT8088_SYSTEM_SCHEDULES` | With `AGENT8088_HOME` set, `1` registers schedules with the OS scheduler and starts each run with this home and config. Without it a separate home only records schedules and never runs them. `agent8088 --mobile` sets it for every extra agent. |
 | `AGENT8088_PROVIDER` | Override the active provider. |
 | `AGENT8088_PERMISSION` | Starting permission mode. |
 | `AGENT8088_SANDBOX` | Override the sandbox backend. |
