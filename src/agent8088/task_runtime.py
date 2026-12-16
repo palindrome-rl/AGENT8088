@@ -14,6 +14,10 @@ from typing import Callable
 
 
 _ACTIVE = contextvars.ContextVar("agent8088_task_runtime", default=None)
+# Tasks a worker thread of this process is running now. A task claimed by this
+# process (worker_pid is our pid) but missing here belonged to a worker thread
+# that died: the process is alive, so the pid alone would call it running forever.
+_RUNNING_HERE: set[str] = set()
 _SECRET_WORDS = ("key", "token", "secret", "password", "authorization")
 
 
@@ -231,7 +235,7 @@ class TaskStore:
 
     def worker_is_alive(self, task_id: str) -> bool:
         task = self.get(task_id)
-        return bool(task and self.process_is_alive(int(task.get("worker_pid") or 0)))
+        return bool(task and int(task.get("worker_pid") or 0) and self.worker_alive(task))
 
     def checkpoint(self, task_id: str, *, messages=None, answer=None, state=None, error=None,
                    trajectory=None):
@@ -279,6 +283,24 @@ class TaskStore:
             })
         self.db.commit()
 
+    @classmethod
+    def worker_alive(cls, task: dict) -> bool:
+        """The worker recorded on a task is still running it."""
+        pid = int(task.get("worker_pid") or 0)
+        if pid == os.getpid():
+            return task["id"] in _RUNNING_HERE
+        return cls.process_is_alive(pid)
+
+    def recover_if_stale(self, task: dict) -> dict:
+        """A task shown as working whose worker is gone (the process exited or
+        its thread died) is made resumable now, so a listing never reports a
+        crashed task as running. Returns the task as it is after that."""
+        if (task.get("state") in {"running", "queued", "cancelling"}
+                and int(task.get("worker_pid") or 0) and not self.worker_alive(task)):
+            self.recover(task["id"])
+            return self.get(task["id"]) or task
+        return task
+
     def recover(self, task_id: str) -> int:
         """Mark one task interrupted by a process death as resumable."""
         self.db.execute("BEGIN IMMEDIATE")
@@ -288,7 +310,7 @@ class TaskStore:
             self.db.rollback()
             return 0
         worker_pid = int(task.get("worker_pid") or 0)
-        if self.process_is_alive(worker_pid):
+        if self.worker_alive(task):
             self.db.rollback()
             return 0
         cur = self.db.execute(
@@ -369,32 +391,7 @@ def run_task(goal: str, agent: Callable, *, store: TaskStore, workspace: str | P
 
     ``verify`` is deliberately explicit: a model's prose is not proof that work exists.
     """
-    if task_id:
-        task = store.get(task_id)
-        if not task:
-            raise KeyError(task_id)
-        if task["state"] in {"completed", "cancelled"}:
-            return task
-        if task["state"] == "cancelling":
-            if store.worker_is_alive(task_id):
-                return task
-            store.recover(task_id)
-            return store.get(task_id)
-        # Pre-ownership checkpoints migrate with worker_pid=0. Recover a
-        # running legacy checkpoint too, rather than silently failing claim().
-        if (task["state"] == "running" or
-                task["state"] == "queued" and int(task.get("worker_pid") or 0)):
-            if store.worker_is_alive(task_id):
-                return task
-            store.recover(task_id)
-        if not store.claim(task_id):
-            return store.get(task_id) or task
-        task = store.get(task_id)
-        # The model API receives its system prompt separately. Drop any stale
-        # in-band system messages from an interrupted pre-runtime run.
-        messages = [m for m in json.loads(task["messages_json"])
-                    if m.get("role") != "system"]
-    else:
+    if not task_id:
         messages = [{"role": "user", "content":
                      "This is a durable task. Work in small, concrete tool steps. "
                      "Checkpointed progress survives a restart. Do not claim completion "
@@ -402,9 +399,44 @@ def run_task(goal: str, agent: Callable, *, store: TaskStore, workspace: str | P
                      "final answer with TASK_COMPLETE; otherwise end it with TASK_PROGRESS.\n\n"
                      + goal}]
         task_id = store.create(goal, workspace, messages)
-        if not store.claim(task_id):
-            return store.get(task_id)
+    # Registered before the claim, so this process never takes its own live
+    # worker for a dead one; a second worker of this process already holds it.
+    if task_id in _RUNNING_HERE:
+        return store.get(task_id)
+    _RUNNING_HERE.add(task_id)
+    try:
+        return _run_task(task_id, agent, store=store, max_slices=max_slices,
+                         slice_turns=slice_turns, verify=verify, on_slice=on_slice,
+                         agent_kwargs=agent_kwargs)
+    finally:
+        _RUNNING_HERE.discard(task_id)
+
+
+def _run_task(task_id, agent, *, store, max_slices, slice_turns, verify, on_slice, agent_kwargs):
     task = store.get(task_id)
+    if not task:
+        raise KeyError(task_id)
+    if task["state"] in {"completed", "cancelled"}:
+        return task
+    if task["state"] == "cancelling":
+        if store.worker_is_alive(task_id):
+            return task
+        store.recover(task_id)
+        return store.get(task_id)
+    # Pre-ownership checkpoints migrate with worker_pid=0. Recover a
+    # running legacy checkpoint too, rather than silently failing claim().
+    if (task["state"] == "running" or
+            task["state"] == "queued" and int(task.get("worker_pid") or 0)):
+        if store.worker_is_alive(task_id):
+            return task
+        store.recover(task_id)
+    if not store.claim(task_id):
+        return store.get(task_id) or task
+    task = store.get(task_id)
+    # The model API receives its system prompt separately. Drop any stale
+    # in-band system messages from an interrupted pre-runtime run.
+    messages = [m for m in json.loads(task["messages_json"])
+                if m.get("role") != "system"]
     try:
         _run_claimed_task(agent, store, task_id, messages, max_slices=max_slices,
                           slice_turns=slice_turns, verify=verify, on_slice=on_slice,
@@ -482,7 +514,10 @@ def _run_claimed_task(agent, store, task_id, messages, *, max_slices, slice_turn
             "with tools. Report TASK_COMPLETE if the task is now fully complete and "
             "verified; otherwise report TASK_PROGRESS. Never claim completion without proof."
             + (f"\nVerifier feedback: {feedback}" if feedback else "")})
-        store.checkpoint(task_id, messages=_compact(messages), state="queued",
+        # The worker goes straight on to the next slice, so the task stays
+        # "running". It used to be set to "queued" here, and every task showed
+        # as waiting to start for most of the time it was working.
+        store.checkpoint(task_id, messages=_compact(messages),
                          trajectory=runtime.trajectory_state)
     else:
         store.update(task_id, state="paused")
