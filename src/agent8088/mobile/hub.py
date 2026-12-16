@@ -725,7 +725,9 @@ class Hub:
                     agent.server.stop()  # a leftover from a failed start
                 server = AgentServer(
                     self.exe, workspace, port=ephemeral_port(),
-                    extra_env={"AGENT8088_HOME": str(home)},
+                    # Its own home, but schedules it adds are real ones that run
+                    # as this agent (a scratch home would only record them).
+                    extra_env={"AGENT8088_HOME": str(home), "AGENT8088_SYSTEM_SCHEDULES": "1"},
                     # One shared config/permission override would defeat per-agent settings.
                     drop_env=("AGENT8088_CONFIG", "AGENT8088_PERMISSION"),
                     log_path=self.agent_dir(agent.id) / "engine.log",
