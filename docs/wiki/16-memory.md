@@ -172,12 +172,23 @@ the fix.
 
 ## The embedding model
 
-Default: **`nomic-embed-text`** — 274 MB, 768 dimensions, 8192-token context.
-The installers pull it for you.
+Default: **`nomic-embed-text`** — 274 MB, 768 dimensions, 8192-token context,
+served by a local Ollama. The installers set it up:
+
+- Ollama installed but not running: started, then the model is pulled.
+- Ollama not installed: an interactive install asks whether to install it
+  (about 1 GB, runs in the background; the default answer is no). An unattended
+  install skips it unless `-WithOllama` / `--with-ollama` or
+  `AGENT8088_INSTALL_OLLAMA=1` is set. Without Ollama, recall uses keywords only.
+
+To do the same on an existing install, or after declining:
 
 ```bash
-ollama pull nomic-embed-text
+agent8088 --embeddings-setup   # starts Ollama, offers to install it, pulls the model
 ```
+
+`/doctor` reports a stopped or missing Ollama as "Semantic recall" and
+`/doctor --fix` runs the same setup.
 
 It is chosen over `qwen3-embedding:0.6b` (~1.2 GB, top of the MTEB multilingual
 leaderboard) deliberately. This workload is one-line facts and short queries,
@@ -220,7 +231,8 @@ How a missing embedder is handled, so a machine without Ollama is not nagged:
   configured client transport instead: a failed direct connection would not prove that a proxy cannot reach them.
 - **Ollama is not installed on this machine** (the default `ollama` provider, no `ollama` command, no Ollama
   folder): keyword search is simply the mode. Nothing is announced during the session; `/capabilities` and
-  `/memory` show "keyword-only (BM25)", and recall and tool selection both use keywords.
+  `/memory` show "keyword-only (BM25)", recall and tool selection both use keywords, and `/doctor` names
+  `agent8088 --embeddings-setup` as the optional way to add Ollama.
 - **Ollama is installed but not running, or another provider you chose does not answer:** announced once, with the
   fix, then left alone.
 - A service that keeps failing is asked again after 5 minutes, then 30 minutes, then every 2 hours (a machine with

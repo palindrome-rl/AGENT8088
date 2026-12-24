@@ -39,7 +39,8 @@ def test_corrupt_pdf_reports_attention_not_ready(monkeypatch,tmp_path):
 def test_foreign_session_id_is_rejected(monkeypatch,tmp_path):
     a,c=setup(monkeypatch,tmp_path)
     result=asyncio.run(web.upload_attachment(request('a.txt',b'alpha')))
-    c.S.name='other'
+    # Another chat is another Session (its own id), not the same one renamed.
+    c.S=SimpleNamespace(name='other')
     import pytest
     with pytest.raises(ValueError,match='does not belong'):
         web._validated_attachments([result['id']],a,c)

@@ -204,6 +204,10 @@ MEMORY_ENGINE=""
 # Empty (unset) until --with/--skip-libreoffice or $AGENT8088_INSTALL_LIBREOFFICE
 # resolves it; true/false once decided.
 LIBREOFFICE_CHOICE=""
+# Empty until --with/--skip-ollama, $AGENT8088_INSTALL_OLLAMA or the prompt resolves it.
+OLLAMA_CHOICE=""
+# Semantic recall after the embedding stage: on, off, or empty before it runs.
+SEMANTIC_RECALL=""
 IS_INTERACTIVE=true
 FRESH_INSTALL=false
 CONFIG_CREATED=false
@@ -263,6 +267,8 @@ while [[ $# -gt 0 ]]; do
             ;;
         --with-libreoffice) LIBREOFFICE_CHOICE=true; shift ;;
         --skip-libreoffice) LIBREOFFICE_CHOICE=false; shift ;;
+        --with-ollama) OLLAMA_CHOICE=true; shift ;;
+        --skip-ollama) OLLAMA_CHOICE=false; shift ;;
         -h|--help)
             echo "Agent8088 Installer"
             echo ""
@@ -274,6 +280,8 @@ while [[ $# -gt 0 ]]; do
             echo "  --memory BACKEND      Memory engine: native (default) or mem0"
             echo "  --with-libreoffice    Also install LibreOffice (off by default; docx/pptx/xlsx conversion)"
             echo "  --skip-libreoffice    Don't install LibreOffice (the default)"
+            echo "  --with-ollama         Install Ollama if missing, for semantic memory recall (asked otherwise)"
+            echo "  --skip-ollama         Don't install Ollama (an installed one is still started)"
             echo "  -h, --help            Show this help"
             exit 0
             ;;
@@ -496,6 +504,7 @@ esac
 
 T_OLLAMA_CHECK=$((15  * TIMEOUT_SCALE))   # nothing, local - instant unless the daemon is wedged
 T_OLLAMA_PULL=$((600  * TIMEOUT_SCALE))   # 274 MB embedding model
+T_OLLAMA_INSTALL=$((1200 * TIMEOUT_SCALE)) # ~1 GB Ollama download, opt-in
 T_NPM=$((300          * TIMEOUT_SCALE))   # 142 small packages, mostly round-trips
 T_CHROMIUM=$((600     * TIMEOUT_SCALE))   # ~150 MB browser download
 T_NODE_DL=$((180      * TIMEOUT_SCALE))   # ~30 MB tarball
@@ -2308,18 +2317,116 @@ install_code_review() {
     fi
 }
 
+# Whether to install Ollama when it is missing: echoes "true" or "false".
+#
+# Semantic recall needs an embedding model, served by Ollama by default. Ollama
+# is ~1 GB and runs as a background service, so it is never installed unasked:
+# the prompt defaults to no and an unattended install skips it unless
+# --with-ollama or AGENT8088_INSTALL_OLLAMA=1 says otherwise. Same contract as
+# install.ps1's Read-OllamaConsent.
+resolve_ollama_choice() {
+    if [ -n "$OLLAMA_CHOICE" ]; then
+        echo "$OLLAMA_CHOICE"
+        return
+    fi
+    case "${AGENT8088_INSTALL_OLLAMA:-}" in
+        1|y|yes|true)  echo "true"; return ;;
+        0|n|no|false)  echo "false"; return ;;
+    esac
+    if ! _can_prompt || [ -n "${CI:-}" ]; then
+        echo "false"
+        return
+    fi
+    {
+        echo ""
+        echo "    Memory recall works by keywords. With Ollama it also finds memories by"
+        echo "    meaning, using the $EMBED_MODEL embedding model (274 MB)."
+        echo "    Ollama is about 1 GB and runs in the background."
+        echo "    You can add it later with: agent8088 --embeddings-setup"
+    } >&2
+    local answer
+    answer="$(_read_from_terminal "Install Ollama for semantic recall? [y/N]: ")"
+    answer="$(echo "$answer" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    case "$answer" in
+        y|yes) echo "true" ;;
+        *)     echo "false" ;;
+    esac
+}
+
+# Ollama's own installer on Linux (asks for sudo itself and sets up a service),
+# Homebrew on macOS.
+install_ollama() {
+    local _rc=0
+    log_info "Installing Ollama (about 1 GB)..."
+    case "$OS" in
+        macos)
+            if command -v brew >/dev/null 2>&1; then
+                run_with_timeout "$T_OLLAMA_INSTALL" brew install ollama >>"$INSTALL_LOG" 2>&1 </dev/null || _rc=$?
+            else
+                _rc=1
+            fi
+            ;;
+        linux)
+            if command -v curl >/dev/null 2>&1; then
+                run_with_timeout_foreground "$T_OLLAMA_INSTALL" sh -c 'curl -fsSL https://ollama.com/install.sh | sh' || _rc=$?
+            else
+                _rc=1
+            fi
+            ;;
+        *) _rc=1 ;;
+    esac
+    if command -v ollama >/dev/null 2>&1; then
+        log_success "Ollama installed"
+        return 0
+    fi
+    log_warn "Ollama install did not complete (exit $_rc)."
+    return 1
+}
+
+# Start an installed Ollama that is not running, detached so it outlives the installer.
+start_ollama_daemon() {
+    if run_with_timeout "$T_OLLAMA_CHECK" ollama list >/dev/null 2>&1; then
+        return 0
+    fi
+    log_info "Ollama is installed but not running - starting it..."
+    nohup ollama serve >/dev/null 2>&1 </dev/null &
+    local _i=0
+    while [ "$_i" -lt 30 ]; do
+        if run_with_timeout "$T_OLLAMA_CHECK" ollama list >/dev/null 2>&1; then
+            log_success "Ollama started"
+            return 0
+        fi
+        sleep 1
+        _i=$((_i + 1))
+    done
+    return 1
+}
+
 install_embedding_model() {
+    SEMANTIC_RECALL="off"
     if ! command -v ollama >/dev/null 2>&1; then
-        # A cloud provider (OpenAI, Gemini, Cerebras...) serves /embeddings itself,
-        # so there is nothing to pull. Only say something if memory would be worse
-        # off, which is when Ollama is the configured provider.
-        log_info "Ollama not found - memory will embed through your configured provider"
+        if [ "$(resolve_ollama_choice)" != "true" ]; then
+            log_info "Ollama not installed - memory recall will use keyword search."
+            record_skip "Semantic recall (Ollama)" "Ollama is not installed (optional)" \
+                "agent8088 --embeddings-setup, or rerun with --with-ollama"
+            return 0
+        fi
+        if ! install_ollama; then
+            record_skip "Semantic recall (Ollama)" "Ollama install did not complete" \
+                "install Ollama from https://ollama.com/download, then: agent8088 --embeddings-setup"
+            return 0
+        fi
+    fi
+    if ! start_ollama_daemon; then
+        record_skip "Semantic recall (Ollama)" "Ollama is installed but did not start" \
+            "start Ollama (or run: ollama serve), then: agent8088 --embeddings-setup"
         return 0
     fi
     # `ollama list` talks to the daemon on :11434. It answers instantly when that
     # daemon is healthy and never when it is wedged, which is why it is guarded at
     # all despite being a local call.
     if run_with_timeout "$T_OLLAMA_CHECK" ollama list 2>/dev/null | grep -q "^${EMBED_MODEL}"; then
+        SEMANTIC_RECALL="on"
         log_success "Embedding model $EMBED_MODEL already present"
         return 0
     fi
@@ -2327,11 +2434,12 @@ install_embedding_model() {
     _pull_rc=0
     run_with_timeout "$T_OLLAMA_PULL" ollama pull "$EMBED_MODEL" >/dev/null 2>&1 || _pull_rc=$?
     if [ "$_pull_rc" -eq 0 ]; then
+        SEMANTIC_RECALL="on"
         log_success "Embedding model $EMBED_MODEL installed"
     else
         warn_stage "$_pull_rc" "$T_OLLAMA_PULL" "Embedding model $EMBED_MODEL" \
             "memory recall will use keyword search only" \
-            "ollama pull $EMBED_MODEL"
+            "agent8088 --embeddings-setup"
     fi
 }
 
@@ -2731,6 +2839,11 @@ verify_install() {
         echo "  Memory:   mem0 (Qdrant vector store; /memory engine native to switch)"
     else
         echo "  Memory:   native SQLite (rerun with --memory mem0 to add the mem0 engine)"
+    fi
+    if [ "$SEMANTIC_RECALL" = on ]; then
+        echo "  Recall:   keywords + meaning ($EMBED_MODEL on Ollama)"
+    elif [ "$SEMANTIC_RECALL" = off ]; then
+        echo "  Recall:   keywords only (agent8088 --embeddings-setup adds Ollama for meaning)"
     fi
     if [ "$LIBREOFFICE_INSTALLED" = true ]; then
         echo "  Office:   LibreOffice ready (docx/pptx/xlsx conversion)"

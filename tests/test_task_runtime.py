@@ -1,4 +1,5 @@
 import json
+import os
 import threading
 
 from agent8088.task_runtime import TaskStore, run_task
@@ -144,13 +145,14 @@ def test_concurrent_resume_cannot_claim_between_slices(tmp_path):
         try:
             original_update = worker_store.update
 
-            def hold_queued(task, **fields):
+            def hold_after_slice(task, **fields):
                 original_update(task, **fields)
-                if fields.get("state") == "queued":
+                # The checkpoint between slices (the worker still owns the task).
+                if "Continue this durable task" in fields.get("messages_json", ""):
                     checkpointed.set()
                     release.wait(5)
 
-            worker_store.update = hold_queued
+            worker_store.update = hold_after_slice
             run_task("resume", agent, store=worker_store, workspace=tmp_path,
                      task_id=task_id, max_slices=1)
         finally:
@@ -163,7 +165,8 @@ def test_concurrent_resume_cannot_claim_between_slices(tmp_path):
     try:
         row = run_task("resume", agent, store=second_store, workspace=tmp_path,
                        task_id=task_id)
-        assert row["state"] == "queued"
+        # Between slices the task is still running, not waiting to start.
+        assert row["state"] == "running"
         assert calls == [1]
     finally:
         release.set()
@@ -244,3 +247,83 @@ def test_task_checkpoints_controller_state_for_a_later_resume(tmp_path):
 
     assert row["state"] == "completed"
     assert json.loads(row["trajectory_json"])["operations"][-1]["tool"] == "read_text"
+
+
+def test_a_working_task_is_running_between_slices(tmp_path):
+    store = TaskStore(tmp_path / "tasks.db")
+    seen = []
+
+    def agent(_messages, **_):
+        seen.append(store.list()[0]["state"])
+        return "TASK_PROGRESS"
+
+    try:
+        row = run_task("two slices", agent, store=store, workspace=tmp_path, max_slices=2)
+        assert seen == ["running", "running"]
+        assert row["state"] == "paused"
+    finally:
+        store.close()
+
+
+def test_a_task_whose_worker_thread_died_is_recovered_when_listed(tmp_path):
+    """Claimed by this process (its pid is alive) but no worker thread runs
+    it: it used to show as running forever."""
+    store = TaskStore(tmp_path / "tasks.db")
+    try:
+        task_id = store.create("crashed", tmp_path, [{"role": "user", "content": "go"}])
+        assert store.claim(task_id)
+        assert store.get(task_id)["worker_pid"] == os.getpid()
+        assert not store.worker_is_alive(task_id)
+        row = store.recover_if_stale(store.get(task_id))
+        assert row["state"] == "paused" and row["worker_pid"] == 0
+        assert row["error"] == "process interrupted"
+        # And it resumes from there.
+        resumed = run_task("crashed", lambda *a, **k: "TASK_COMPLETE", store=store,
+                           workspace=tmp_path, task_id=task_id)
+        assert resumed["state"] == "completed"
+    finally:
+        store.close()
+
+
+def test_a_task_of_a_process_that_exited_is_recovered_when_listed(tmp_path):
+    store = TaskStore(tmp_path / "tasks.db")
+    try:
+        task_id = store.create("gone", tmp_path, [{"role": "user", "content": "go"}])
+        store.update(task_id, state="running")
+        store.db.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (0x7FFFFFFF, task_id))
+        store.db.commit()
+        assert store.recover_if_stale(store.get(task_id))["state"] == "paused"
+    finally:
+        store.close()
+
+
+def test_a_task_a_live_worker_thread_runs_is_left_running(tmp_path):
+    path = tmp_path / "tasks.db"
+    store = TaskStore(path)
+    started, release = threading.Event(), threading.Event()
+
+    def agent(_messages, **_):
+        started.set()
+        release.wait(5)
+        return "TASK_COMPLETE"
+
+    task_id = store.create("live", tmp_path, [{"role": "user", "content": "go"}])
+
+    def work():
+        worker_store = TaskStore(path)
+        try:
+            run_task("live", agent, store=worker_store, workspace=tmp_path, task_id=task_id)
+        finally:
+            worker_store.close()
+
+    worker = threading.Thread(target=work)
+    worker.start()
+    try:
+        assert started.wait(5)
+        row = store.recover_if_stale(store.get(task_id))
+        assert row["state"] == "running" and row["worker_pid"] == os.getpid()
+    finally:
+        release.set()
+        worker.join(5)
+        store.close()
+    assert not worker.is_alive()

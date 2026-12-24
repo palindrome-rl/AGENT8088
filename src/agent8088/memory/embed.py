@@ -179,7 +179,8 @@ class Embedder:
                 capabilities.MEMORY_EMBED, active="keyword-only (BM25)", preferred="keyword-only (BM25)",
                 state=capabilities.OK, reason="no embedding service found (Ollama is not installed)",
                 impact="semantic matches are not used; recall and tool selection use keywords",
-                fix=(f"optional: install Ollama and pull {self.model}, or set memory_embed_provider")
+                fix=("optional: agent8088 --embeddings-setup installs Ollama (asks first) and "
+                     f"pulls {self.model}; or set memory_embed_provider")
                 if self.model else "")
         except Exception:  # noqa: BLE001 — reporting must never break recall
             pass
@@ -196,8 +197,10 @@ class Embedder:
                 state=capabilities.DEGRADED,
                 reason=f"embedder {self.model} failed: {self._last_error[:120]}",
                 impact="keyword-only recall and tool selection; semantic matches missed",
-                fix=(f"start Ollama and run ollama pull {self.model} (if Ollama serves it), or agent8088 --memory-setup"
-                     if self.model else "agent8088 --memory-setup"))
+                fix=((f"agent8088 --embeddings-setup (or start Ollama and run ollama pull {self.model})"
+                      if self.provider in ("", "ollama") else
+                      f"make {self.provider} serve {self.model}, or set memory_embed_provider")
+                     if self.model else ""))
         except Exception:  # noqa: BLE001 — reporting must never break recall
             pass
 

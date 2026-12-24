@@ -8,6 +8,7 @@ the same run_agent(), run_tool(), and cmd_* functions the CLI uses.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import json
 import logging
@@ -20,6 +21,7 @@ import time
 import urllib.parse
 import uuid
 from functools import wraps
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -29,10 +31,47 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
+from agent8088 import __version__ as ENGINE_VERSION
 from agent8088 import secret_scan
+
+# Windows takes content types from the registry, where .js is often text/plain;
+# browsers then refuse the web UI's scripts and the page stays blank. Name the
+# types the UI needs before StaticFiles looks them up.
+import mimetypes as _mimetypes
+for _ext, _type in ((".js", "text/javascript"), (".mjs", "text/javascript"), (".css", "text/css"),
+                    (".svg", "image/svg+xml"), (".json", "application/json"), (".wasm", "application/wasm")):
+    _mimetypes.add_type(_type, _ext)
+
+# The web interface other clients (the mobile app, through the mobile bridge)
+# build on. Within a version, fields, messages and endpoints are only added,
+# never removed or renamed; each addition is listed in docs/api/CHANGELOG.md and
+# named in API_FEATURES so a client can tell what this engine supports.
+API_VERSION = 1
+API_FEATURES = (
+    "client_id",            # X-Agent8088-Client header / client_id / hello: a chat view per client
+    "session_updated",      # socket message when another client finished a turn in the viewed chat
+    "verdict",              # structured verdict on the answer message
+    "sessions_updated_at",  # epoch seconds in /api/sessions items
+    "turn_resume",          # hello "resume": a turn outlives its socket; frames carry seq; catch-up
+)
+
+
+def _api_info() -> dict:
+    return {"version": API_VERSION, "engine_version": ENGINE_VERSION, "features": list(API_FEATURES)}
 
 log = logging.getLogger("agent8088.web")
 _SESSION_VIEW_LOCK = threading.Lock()
+# The client (browser tab, phone) making this request, from the
+# X-Agent8088-Client header, a client_id query parameter, or the socket's hello
+# frame. Empty for clients that send none: they share the process-wide view C.S.
+_CLIENT_HEADER = "x-agent8088-client"
+_CLIENT_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
+_client_id: contextvars.ContextVar[str] = contextvars.ContextVar("agent8088_client", default="")
+
+
+def _valid_client_id(value) -> str:
+    value = str(value or "").strip()
+    return value if _CLIENT_ID_RE.fullmatch(value) else ""
 
 
 def _session_view_exclusive(handler):
@@ -343,6 +382,18 @@ app.add_middleware(
 
 
 @app.middleware("http")
+async def _bind_client(request: Request, call_next):
+    """Which client this request comes from, so it reads and moves its own view."""
+    client = _valid_client_id(request.headers.get(_CLIENT_HEADER)
+                              or request.query_params.get("client_id"))
+    token = _client_id.set(client)
+    try:
+        return await call_next(request)
+    finally:
+        _client_id.reset(token)
+
+
+@app.middleware("http")
 async def _serialize_session_changes(request: Request, call_next):
     """Keep session switching and compaction outside running commands.
 
@@ -430,14 +481,16 @@ def _exc_error(exc: BaseException, status: int | None = None) -> JSONResponse:
 
 
 @app.get("/api/status")
-async def get_status():
-    """Current session/engine status."""
+async def get_status(session_id: str = ""):
+    """Engine status, and the chat named by session_id (else the caller's view)."""
     A, C = _eng(), _cl()
-    S = C.S
+    S = _session_or_view(C, session_id)
+    if S is None:
+        return _error("chat not found", 404)
     return {
         "model": A.MODEL_NAME,
         "provider": C._active_provider_name(),
-        "context_pct": C._estimate_context_pct(),
+        "context_pct": C._estimate_context_pct(S),
         "permission_mode": A.PERMISSION_MODE,
         "session_name": S.name or "",
         "session_id": _sid(S),
@@ -465,7 +518,14 @@ async def get_status():
         # Which model actually answered the last call. fallback_for is set
         # ("prov:model") when the configured primary failed over to it.
         "model_served": _model_served(A),
+        "api": _api_info(),
     }
+
+
+@app.get("/api/version")
+async def get_version():
+    """Engine and API version, and the API features this engine supports."""
+    return _api_info()
 
 
 def _capability_rows():
@@ -774,6 +834,8 @@ def _run_durable_task(task_id: str) -> None:
         def agent(messages, **kwargs):
             return A.run_agent(
                 messages, temperature=C.S.temperature, memory_capture=False,
+                # A task is a conversation of its own: it never reads a chat's tool results.
+                session_key=f"task:{task_id}",
                 system_prompt=C._session_system_prompt,
                 tools_def=lambda: A.build_tools_def(C._active_tool_specs()),
                 allowed_tools=lambda: set(C._active_tool_specs()), **kwargs,
@@ -805,7 +867,10 @@ def _start_durable_task(task_id: str) -> None:
 async def list_tasks(include_cancelled: bool = False):
     store = _task_store()
     try:
-        return [_task_view(task) for task in store.list(include_cancelled=include_cancelled)]
+        # A task whose worker is gone is shown as paused (resumable, with the
+        # error), never as still running.
+        return [_task_view(store.recover_if_stale(task))
+                for task in store.list(include_cancelled=include_cancelled)]
     finally:
         store.close()
 
@@ -818,6 +883,7 @@ async def get_task(task_id: str):
             task = store.resolve(task_id)
         except KeyError:
             return _error(f"task not found: {task_id}", 404)
+        task = store.recover_if_stale(task)
         return _task_view(task, store.recent_operations(task["id"]))
     finally:
         store.close()
@@ -1189,6 +1255,11 @@ def _sid(S) -> str:
     return sid
 
 
+def _tool_state_key(S) -> str:
+    """The engine's key for this chat's tool state (see engine.activate_session_state)."""
+    return "web:" + _sid(S)
+
+
 def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -1198,10 +1269,31 @@ def _save_session(C, S) -> None:
     The file's id/source/created_at win over memory; unnamed drafts stay unsaved."""
     if not S.name:
         return
-    path = C._session_path(S.name)
-    previous = _read_session_file(path)
-    S.id = _file_session_id(previous) or _sid(S)
-    _save_session_file(path, {
+    name = S.name
+    checked = getattr(C, "write_session_checked", None)
+    if checked is None:  # a CLI module without the save check (tests' stand-ins)
+        path = C._session_path(name)
+        _save_session_file(path, _session_data(C, S, _read_session_file(path)))
+        return
+    # This module's reader and writer, looked up at call time, so the file
+    # access stays in one place here.
+    saved = checked(S, name, lambda previous: _session_data(C, S, previous),
+                    read=lambda path: _read_session_file(path),
+                    write=lambda path, data: _save_session_file(path, data))
+    if saved != name:
+        # Another program (the CLI) saved this chat since it was opened here;
+        # this copy went to a new name, with a new id, rather than overwrite
+        # those turns.
+        log.warning("%s", C.fork_warning(name, saved))
+
+
+def _session_data(C, S, previous) -> dict:
+    """The session file's JSON for S. A fork (previous is None) is a new chat."""
+    if previous is None:
+        previous, S.id = {}, uuid.uuid4().hex
+    else:
+        S.id = _file_session_id(previous) or _sid(S)
+    return {
         "version": 2,
         "id": S.id,
         "source": previous.get("source") or "web",
@@ -1222,7 +1314,7 @@ def _save_session(C, S) -> None:
         "last_trace": S.last_trace,
         "conversation_trace": S.conversation_trace,
         "trace_path": S.trace_path,
-    })
+    }
 
 
 def _blank_session(C, name: str = ""):
@@ -1239,6 +1331,7 @@ def _blank_session(C, name: str = ""):
     S.disabled_skills = set(getattr(C.S, "disabled_skills", ()))
     S.name = name
     S.id = uuid.uuid4().hex
+    S.file_revision = None  # not the viewed chat's file
     return S
 
 
@@ -1267,6 +1360,11 @@ def _load_session(C, name: str, data: dict):
     S.conversation_trace = trace if isinstance(trace, list) else []
     S.trace_path = str(data.get("trace_path") or "")
     S.id = _file_session_id(data) or S.id
+    # The revision it was loaded at, so a later save notices a CLI save in between.
+    S.file_revision = None
+    note = getattr(C, "note_session_revision", None)
+    if note is not None:
+        note(S, name, data)
     return S
 
 
@@ -1274,18 +1372,134 @@ def _owns_running_turn(name: str) -> bool:
     return bool(_running) and bool(name) and _running["session"].name == name
 
 
+# --- One view per client ----------------------------------------------------
+# A client that names itself (see _client_id) gets its own viewed chat here, so
+# opening or starting a chat on a phone no longer changes what a browser tab is
+# on, and the reverse. Every chat that is open somewhere is one Session object,
+# shared by all its viewers: a turn sent from one client is in the history the
+# other one reads. Clients that send no id keep the old shared view, C.S.
+_VIEW_LIMIT = 64
+_VIEWS: "OrderedDict[str, Any]" = OrderedDict()
+
+
+def _view(C):
+    """The chat the calling client is viewing."""
+    client = _client_id.get()
+    if not client:
+        return C.S
+    S = _VIEWS.get(client)
+    if S is None:
+        # A client's first request opens a new chat: never someone else's.
+        S = _blank_session(C)
+        _set_view(C, S)
+    else:
+        _VIEWS.move_to_end(client)
+    return S
+
+
+def _set_view(C, S) -> None:
+    """Point the calling client (or, for a legacy client, C.S) at S."""
+    client = _client_id.get()
+    if not client:
+        C.S = S
+        return
+    _VIEWS[client] = S
+    _VIEWS.move_to_end(client)
+    while len(_VIEWS) > _VIEW_LIMIT:
+        _, dropped = _VIEWS.popitem(last=False)
+        if dropped is not _running.get("session"):
+            _save_session(C, dropped)
+
+
+def _live_sessions(C) -> list:
+    """Every Session object that is open somewhere, each once."""
+    seen, out = set(), []
+    for S in [getattr(C, "S", None), _running.get("session"), *_VIEWS.values()]:
+        if S is not None and id(S) not in seen:
+            seen.add(id(S))
+            out.append(S)
+    return out
+
+
+def _live_session(C, session_id="", name=""):
+    for S in _live_sessions(C):
+        if (session_id and _sid(S) == session_id) or (name and S.name == name):
+            return S
+    return None
+
+
+def _replace_everywhere(C, old, new) -> None:
+    """Every view of `old` (deleted, say) moves to `new`."""
+    if getattr(C, "S", None) is old:
+        C.S = new
+    for client, S in list(_VIEWS.items()):
+        if S is old:
+            _VIEWS[client] = new
+
+
+def _detached_copy(S):
+    """A copy whose history can be changed without touching S.
+
+    The CLI's /new and /resume rewrite the Session they are given in place.
+    When a client runs them, they get this copy, so another client viewing the
+    same chat keeps it."""
+    T = copy.copy(S)
+    for attr in ("messages", "conversation_trace", "tool_log"):
+        if isinstance(getattr(S, attr, None), list):
+            setattr(T, attr, list(getattr(S, attr)))
+    if isinstance(getattr(S, "trajectory_state", None), dict):
+        T.trajectory_state = dict(S.trajectory_state)
+    if isinstance(getattr(S, "disabled_skills", None), set):
+        T.disabled_skills = set(S.disabled_skills)
+    return T
+
+
+def _client_arrives(C, left, arrived) -> None:
+    """After a named client's /new or /resume (run on a copy of the chat it was
+    on): view the chat it arrived at, joining that chat's open Session if
+    another client has it open, so the two do not overwrite each other."""
+    if arrived.name:
+        # The CLI's /resume keeps the old id; the file has the right one.
+        file_id = _file_session_id(_read_session_file(C._session_path(arrived.name)))
+        if file_id:
+            arrived.id = file_id
+    if _sid(arrived) == _sid(left) and arrived.name == left.name:
+        return  # the command did not move (a taken name, a missing chat)
+    live = (_live_session(C, session_id=_sid(arrived))
+            or (arrived.name and _live_session(C, name=arrived.name)) or None)
+    if live is not None and live is not left:
+        if live is not _running.get("session"):
+            live.__dict__.update(arrived.__dict__)
+        arrived = live
+    _set_view(C, arrived)
+
+
 def _save_outgoing_view(C) -> None:
     """Save the viewed chat before switching away, unless the running turn
     owns it (that turn saves it itself)."""
-    if C.S is not _running.get("session"):
-        _save_session(C, C.S)
+    S = _view(C)
+    if S is not _running.get("session"):
+        _save_session(C, S)
+
+
+def _session_or_view(C, session_id):
+    """The chat a read names (?session_id=), else the caller's view.
+    Reading a chat never changes which chat anyone is viewing."""
+    if not session_id:
+        return _view(C)
+    return _turn_session(C, session_id)
 
 
 def _turn_session(C, session_id):
-    """The Session a chat frame runs on: the viewed chat, or the saved chat with
-    that id (a prompt queued in one chat can be sent after the user moved on)."""
-    if not session_id or session_id == _sid(C.S):
-        return C.S
+    """The Session a chat frame runs on: the viewed chat, a chat open
+    elsewhere, or the saved chat with that id (a prompt queued in one chat can
+    be sent after the user moved on)."""
+    viewed = _view(C)
+    if not session_id or session_id == _sid(viewed):
+        return viewed
+    live = _live_session(C, session_id=session_id)
+    if live is not None:
+        return live
     if C.SESSIONS_DIR.exists():
         for path in C.SESSIONS_DIR.glob("*.json"):
             data = _read_session_file(path)
@@ -1311,7 +1525,9 @@ async def list_sessions():
                     "message_count": len(data.get("messages", [])),
                     "updated": time.strftime("%Y-%m-%d %H:%M",
                                               time.localtime(path.stat().st_mtime)),
-                    "active": path.stem == C.S.name,
+                    # The same moment in seconds since 1970 (UTC), for clients in another time zone.
+                    "updated_at": path.stat().st_mtime,
+                    "active": path.stem == _view(C).name,
                 })
             except (OSError, json.JSONDecodeError):
                 continue
@@ -1335,6 +1551,8 @@ async def get_session(name: str):
 class SessionActionBody(BaseModel):
     name: str = ""
     keep: int = 6
+    # reset / compact: the chat to act on; empty means the caller's view.
+    session_id: str = ""
 
 class SessionRenameBody(BaseModel):
     new_name: str
@@ -1362,12 +1580,13 @@ async def rename_session(name: str, body: SessionRenameBody):
         return {"ok": True, "name": new_name}
     if _owns_running_turn(old_name):
         return _error(RUNNING_SESSION_BUSY.format(name=old_name), 409)
-    active = C.S.name == old_name
+    live = _live_session(C, name=old_name)
     try:
         old_path.rename(new_path)
-        if active:
-            C.S.name = new_name
-            _save_session(C, C.S)
+        if live is not None:
+            # Every client viewing it shares this object, so all see the new name.
+            live.name = new_name
+            _save_session(C, live)
         else:
             data = json.loads(new_path.read_text(encoding="utf-8"))
             data["name"] = new_name
@@ -1390,7 +1609,8 @@ async def delete_session(name: str):
         return _error(f"session not found: {safe_name}", 404)
     if _owns_running_turn(safe_name):
         return _error(RUNNING_SESSION_BUSY.format(name=safe_name), 409)
-    active = C.S.name == safe_name
+    active = _view(C).name == safe_name
+    live = _live_session(C, name=safe_name)
     deleted_id = _file_session_id(_read_session_file(path))
     try:
         path.unlink()
@@ -1398,10 +1618,10 @@ async def delete_session(name: str):
         return _error(f"could not delete session: {exc}", 500)
     if deleted_id:
         _session_allowlist.pop(deleted_id, None)
-    if active:
+    if live is not None:
         # A new object, never a clear in place (KeyError: 'checklist' when a
-        # turn still held the old one).
-        C.S = _blank_session(C)
+        # turn still held the old one). Every client on it moves to the blank.
+        _replace_everywhere(C, live, _blank_session(C))
     return {"ok": True, "name": safe_name, "active": active}
 
 @app.post("/api/sessions/new")
@@ -1413,8 +1633,9 @@ async def new_session(body: SessionActionBody):
     # C.S becomes a new one (never cleared in place).
     if not body.name.strip():
         _save_outgoing_view(C)
-        C.S = _blank_session(C)
-        return {"ok": True, "name": "", "id": C.S.id}
+        S = _blank_session(C)
+        _set_view(C, S)
+        return {"ok": True, "name": "", "id": S.id}
     try:
         safe_name = C._session_name(body.name)
     except ValueError as exc:
@@ -1423,9 +1644,10 @@ async def new_session(body: SessionActionBody):
     if path.exists():
         return _error(f"session exists: {safe_name} (use /resume)", 409)
     _save_outgoing_view(C)
-    C.S = _blank_session(C, safe_name)
-    _save_session(C, C.S)
-    return {"ok": True, "name": safe_name, "id": C.S.id}
+    S = _blank_session(C, safe_name)
+    _set_view(C, S)
+    _save_session(C, S)
+    return {"ok": True, "name": safe_name, "id": S.id}
 
 
 @app.post("/api/sessions/resume")
@@ -1443,9 +1665,9 @@ async def resume_session(body: SessionActionBody):
     if _owns_running_turn(safe_name):
         # Back to the chat whose task is running: view its live Session.
         _save_outgoing_view(C)
-        C.S = _running["session"]
+        _set_view(C, _running["session"])
         return {"ok": True, "name": safe_name, "id": _running["id"],
-                "messages": len(C.S.messages), "running": True}
+                "messages": len(_running["session"].messages), "running": True}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -1454,21 +1676,36 @@ async def resume_session(body: SessionActionBody):
         return _error("could not load session: invalid session file", 400)
     loaded = _load_session(C, safe_name, data)
     _save_outgoing_view(C)
-    # A new object, never mutated in place: a running turn keeps its own.
-    C.S = loaded
+    live = _live_session(C, name=safe_name)
+    if live is not None:
+        # Open on another client: join it rather than keep a second copy that
+        # would overwrite the other's turns on save. It is not running (checked
+        # above), so refreshing it from the file in place is safe; the file may
+        # hold turns another program (the CLI) added.
+        loaded.id = _file_session_id(data) or _sid(live)
+        live.__dict__.update(loaded.__dict__)
+        loaded = live
+    # Otherwise a new object, never mutated in place: a running turn keeps its own.
+    _set_view(C, loaded)
     return {"ok": True, "name": safe_name, "id": loaded.id, "messages": len(loaded.messages)}
 
 
 @app.post("/api/sessions/reset")
 @_session_view_exclusive
-async def reset_session():
-    """Clear active session, retain name."""
+async def reset_session(body: SessionActionBody | None = None):
+    """Clear a chat's history, keeping its name: the one named by session_id,
+    else the caller's view."""
     C = _cl()
-    if C.S is _running.get("session"):
-        return _error(RUNNING_SESSION_BUSY.format(name=C.S.name or "This chat"), 409)
-    # Replace, not clear in place (KeyError: 'checklist' otherwise).
-    S = C.S
+    S = _session_or_view(C, body.session_id if body else "")
+    if S is None:
+        return _error("chat not found", 404)
+    if S is _running.get("session"):
+        return _error(RUNNING_SESSION_BUSY.format(name=S.name or "This chat"), 409)
     _session_allowlist.pop(_sid(S), None)
+    # The chat keeps its id, so its tool results would otherwise survive the reset.
+    forget = getattr(_eng(), "forget_session_state", None)
+    if forget is not None:
+        forget(_tool_state_key(S))
     S.messages = []
     S.trajectory_state = {}
     S.last_trace = None
@@ -1487,7 +1724,10 @@ async def compact_session(body: SessionActionBody):
     if _running:
         # Compaction is a model call of its own; one agent task runs at a time.
         return _error(ANOTHER_TURN_RUNNING, 409)
-    S = C.S  # the chat being compacted, even if the view changes meanwhile
+    # The chat being compacted, fixed now even if the view changes meanwhile.
+    S = _session_or_view(C, body.session_id)
+    if S is None:
+        return _error("chat not found", 404)
     keep = body.keep or 6
     # The CLI's cmd_compact calls A.run_agent with a summarization prompt.
     # We delegate to the same logic.
@@ -1864,12 +2104,15 @@ async def get_dump():
 
 
 @app.get("/api/history")
-async def get_history():
-    """Full current conversation, plus whether it owns the running task and
-    any approval that task is waiting on (so it can be answered after
-    switching back to this chat)."""
+async def get_history(session_id: str = ""):
+    """A chat's full conversation (the one named by session_id, else the
+    caller's view), plus whether it owns the running task and any approval that
+    task is waiting on (so it can be answered after switching back to it).
+    Reading a chat by id does not change which chat anyone is viewing."""
     C = _cl()
-    S = C.S
+    S = _session_or_view(C, session_id)
+    if S is None:
+        return _error("chat not found", 404)
     sid = _sid(S)
 
     def waiting(store):
@@ -1895,13 +2138,23 @@ _ATTACHMENT_MAX_COUNT = 5
 _ATTACHMENT_CONTEXT_HEADER = "\n\n[Agent8088 attachment context — not shown in chat]\n"
 
 
-def _attachment_session(C, S=None) -> str:
-    name = str((S or C.S).name or "web-session")
-    return re.sub(r"[^A-Za-z0-9_-]", "_", name)[:80] or "web-session"
+def _attachment_session(A, C, S=None) -> str:
+    """The chat's upload folder name, by chat id.
+
+    It used to be the chat's name, and every unnamed chat was "web-session", so
+    two unnamed chats shared one folder and each could open the other's uploads
+    (it is also the run's document root). A named chat that already has a folder
+    under its old name keeps it, so its earlier uploads still open."""
+    S = S or _view(C)
+    if S.name:
+        legacy = re.sub(r"[^A-Za-z0-9_-]", "_", str(S.name))[:80]
+        if legacy and legacy != "web-session" and (A.ARTIFACTS_ROOT / ".web-attachments" / legacy).is_dir():
+            return legacy
+    return "chat-" + _sid(S)
 
 
 def _attachment_index(A, C, S=None) -> Path:
-    directory = A.ARTIFACTS_ROOT / ".web-attachments" / _attachment_session(C, S)
+    directory = A.ARTIFACTS_ROOT / ".web-attachments" / _attachment_session(A, C, S)
     directory.mkdir(parents=True, exist_ok=True)
     return directory / "index.json"
 
@@ -2465,10 +2718,122 @@ async def toggle_audit(body: dict):
 
 # === WebSocket for streaming chat ===
 
+# --- Turns that outlive their socket (API feature "turn_resume") ---
+# A named client that says {"type":"hello","resume":true} keeps its chat turns
+# running when its socket closes; a phone app is suspended, and its socket
+# dropped, within a minute. Every frame of such a turn carries "seq", counted
+# per client, and is held so the client's next socket can ask for the frames
+# after the last seq it saw ({"type":"hello","resume":true,"after_seq":N}).
+# Only the client's latest turn is held, until _HELD_SECONDS after it ends.
+_HELD_FRAMES = 20000
+_HELD_SECONDS = 600
+_client_seq: dict[str, int] = {}
+_relays: dict[str, "_TurnRelay"] = {}
+
+
+class _TurnRelay:
+    """The numbered, held frames of one client's chat turn and the socket
+    they currently go to (None while the client is away). Used on the event
+    loop only."""
+
+    def __init__(self, client: str, session_id: str, ws, interrupt):
+        self.client = client
+        self.session_id = session_id
+        self.ws = ws
+        self.interrupt = interrupt
+        self.frames: deque = deque(maxlen=_HELD_FRAMES)
+        self.done = False
+        self.finished_at = 0.0
+
+    async def send(self, event: dict) -> None:
+        seq = _client_seq.get(self.client, 0) + 1
+        _client_seq[self.client] = seq
+        event["seq"] = seq
+        self.frames.append(event)
+        ws = self.ws
+        if ws is None:
+            return
+        try:
+            await ws.send_json(event)
+        except Exception:
+            # Gone: the frame stays held for the client's next socket.
+            if self.ws is ws:
+                self.ws = None
+
+    def finish(self) -> None:
+        self.done = True
+        self.finished_at = time.time()
+
+    def attach(self, ws) -> None:
+        """Send the rest of the turn to ws: its frames, its Stop and its
+        approval and plan prompts."""
+        self.ws = ws
+        _turn_interrupts[id(ws)] = self.interrupt
+        for store in (_pending_approvals, _pending_plan_approvals):
+            for entry in list(store.values()):
+                if entry.get("relay") is self:
+                    entry["owner"] = id(ws)
+
+
+def _prune_relays() -> None:
+    cutoff = time.time() - _HELD_SECONDS
+    for client, relay in list(_relays.items()):
+        if relay.done and relay.finished_at < cutoff:
+            _relays.pop(client, None)
+
+
+def _resume_state(client: str, after_seq) -> tuple[dict, "_TurnRelay | None"]:
+    """What the hello reply tells a resuming client, and the turn whose held
+    frames after after_seq it is sent (None: nothing to send).
+
+    "held" is false when some frames after after_seq are no longer held (too
+    old, or numbered before an engine restart): the client reloads the chat."""
+    _prune_relays()
+    relay = _relays.get(client)
+    last = _client_seq.get(client, 0)
+    info = {"seq": last, "held": False, "running": bool(relay and not relay.done),
+            "session_id": relay.session_id if relay else ""}
+    if isinstance(after_seq, bool) or not isinstance(after_seq, int) or not 0 <= after_seq <= last:
+        return info, None
+    if relay is None or not relay.frames:
+        info["held"] = after_seq == last
+        return info, None
+    if after_seq < relay.frames[0]["seq"] - 1:
+        return info, None
+    info["held"] = True
+    return info, relay
+
+
+async def _replay_and_attach(relay: "_TurnRelay", ws, after_seq: int) -> None:
+    """Send the held frames after after_seq, then the rest of the turn as it
+    happens. Frames the turn sends during the replay are picked up by the
+    loop; attaching happens with nothing left unsent, so none is lost."""
+    sent = after_seq
+    while True:
+        pending = [frame for frame in list(relay.frames) if frame["seq"] > sent]
+        if not pending:
+            break
+        for frame in pending:
+            await ws.send_json(frame)
+            sent = frame["seq"]
+    if not relay.done:
+        relay.attach(ws)
+
+
+async def _turn_send(ws, msg: dict, event: dict) -> None:
+    """A frame of this turn: through its relay when it has one."""
+    relay = msg.get("_relay")
+    if relay is not None:
+        await relay.send(event)
+    else:
+        await ws.send_json(event)
+
+
 class _ConnectionManager:
-    """Track active WebSocket connections."""
+    """Track active WebSocket connections and the client each belongs to."""
     def __init__(self):
         self.active: list[WebSocket] = []
+        self.clients: dict[int, str] = {}
 
     async def connect(self, ws: WebSocket):
         await ws.accept()
@@ -2477,6 +2842,25 @@ class _ConnectionManager:
     def disconnect(self, ws: WebSocket):
         if ws in self.active:
             self.active.remove(ws)
+        self.clients.pop(id(ws), None)
+
+    async def notify_viewers(self, session_id: str, source) -> None:
+        """Tell the other clients viewing this chat that it changed, so they
+        reload its history. Events of the turn itself go to the client that
+        sent it only; this is how a phone sees a turn sent from a browser."""
+        if not session_id:
+            return
+        for ws in list(self.active):
+            client = self.clients.get(id(ws))
+            if ws is source or not client:
+                continue
+            S = _VIEWS.get(client)
+            if S is None or getattr(S, "id", "") != session_id:
+                continue
+            try:
+                await ws.send_json({"type": "session_updated", "session_id": session_id})
+            except Exception:
+                pass
 
 manager = _ConnectionManager()
 
@@ -2516,12 +2900,21 @@ async def websocket_endpoint(ws: WebSocket):
         return
     await manager.connect(ws)
     A, C = _eng(), _cl()
+    # Turns started below run in tasks that copy this context, so they read
+    # and move this client's own view.
+    query = getattr(ws, "query_params", None) or {}
+    client = _valid_client_id(ws.headers.get(_CLIENT_HEADER) or query.get("client_id"))
+    if client:
+        _client_id.set(client)
+        manager.clients[id(ws)] = client
     # A turn runs as its own task so this loop keeps reading. Awaiting the turn
     # inline (as this used to) meant receive_json() was not called again until
     # the turn finished, so `interrupt`, `approval` and `plan_approval` sat
     # unread in the socket for the whole turn - the stop button did nothing and
     # an approval could not release the turn that was waiting on it.
     turn: asyncio.Task | None = None
+    # Set by hello "resume": this socket's chat turns keep running after it closes.
+    keep_turns = False
 
     def _busy() -> bool:
         return turn is not None and not turn.done()
@@ -2533,19 +2926,45 @@ async def websocket_endpoint(ws: WebSocket):
             # The socket may have closed between the turn finishing and this
             # notification being sent.
             pass
+        await manager.notify_viewers(session_id, ws)
+
+    async def _relay_turn_complete(relay, session_id):
+        await relay.send({"type": "turn_complete", "session_id": session_id})
+        relay.finish()
+        await manager.notify_viewers(session_id, relay.ws or ws)
 
     def _turn_finished(done: asyncio.Task, msg: dict):
         nonlocal turn
         if turn is done:
             turn = None
-        asyncio.create_task(_notify_turn_complete(msg.get("_session_id", "")))
+        relay = msg.get("_relay")
+        if relay is not None:
+            asyncio.create_task(_relay_turn_complete(relay, msg.get("_session_id", "")))
+        else:
+            asyncio.create_task(_notify_turn_complete(msg.get("_session_id", "")))
 
     try:
         while True:
             msg = await ws.receive_json()
             msg_type = msg.get("type")
 
-            if msg_type in ("chat", "command"):
+            if msg_type == "hello":
+                # A client that cannot set a header names itself here, before
+                # its first turn.
+                hello = _valid_client_id(msg.get("client_id"))
+                if hello and not _busy():
+                    _client_id.set(hello)
+                    manager.clients[id(ws)] = hello
+                reply = {"type": "hello", "client_id": _client_id.get(),
+                         "session_id": _sid(_view(C)), "api": _api_info()}
+                resumed = None
+                if msg.get("resume") is True and _client_id.get():
+                    keep_turns = True
+                    reply["resume"], resumed = _resume_state(_client_id.get(), msg.get("after_seq"))
+                await ws.send_json(reply)
+                if resumed is not None:
+                    await _replay_and_attach(resumed, ws, msg["after_seq"])
+            elif msg_type in ("chat", "command"):
                 if _busy():
                     await ws.send_json({
                         "type": "error",
@@ -2554,6 +2973,7 @@ async def websocket_endpoint(ws: WebSocket):
                     })
                     continue
                 handler = _handle_chat if msg_type == "chat" else _handle_command
+                msg["_keep"] = keep_turns
                 turn = asyncio.create_task(_run_turn(handler, ws, msg, A, C))
                 turn.add_done_callback(lambda done, msg=msg: _turn_finished(done, msg))
             elif msg_type == "interrupt":
@@ -2573,15 +2993,25 @@ async def websocket_endpoint(ws: WebSocket):
                     entry["mode"] = msg.get("mode", "")
                     entry["event"].set()
     except WebSocketDisconnect:
-        manager.disconnect(ws)
-        # Only this socket's turn: closing one tab used to stop another's.
-        _interrupt_turn_of(ws)   # let the orphaned turn wind itself down
-        _fail_pending_waits(owner=id(ws))
+        _socket_closed(ws, keep_turns)
     except Exception as exc:
         log.error("WebSocket error: %s", exc)
-        manager.disconnect(ws)
-        _interrupt_turn_of(ws)
-        _fail_pending_waits(owner=id(ws))
+        _socket_closed(ws, keep_turns)
+
+
+def _socket_closed(ws, keep_turns: bool) -> None:
+    manager.disconnect(ws)
+    for relay in list(_relays.values()):
+        if relay.ws is ws:
+            relay.ws = None
+    if keep_turns:
+        # The turn goes on, its frames held, and its prompts wait (up to their
+        # usual time) for the client's next socket.
+        _fail_pending_waits(owner=id(ws), keep_relayed=True)
+        return
+    # Only this socket's turn: closing one tab used to stop another's.
+    _interrupt_turn_of(ws)   # let the orphaned turn wind itself down
+    _fail_pending_waits(owner=id(ws))
 
 
 async def _run_turn(handler, ws: WebSocket, msg: dict, A, C) -> None:
@@ -2593,8 +3023,8 @@ async def _run_turn(handler, ws: WebSocket, msg: dict, A, C) -> None:
     except Exception as exc:
         log.exception("turn failed")
         try:
-            await ws.send_json({"type": "error", "message": scrub_markup(str(exc)),
-                                "session_id": msg.get("_session_id", "")})
+            await _turn_send(ws, msg, {"type": "error", "message": scrub_markup(str(exc)),
+                                       "session_id": msg.get("_session_id", "")})
         except Exception:
             pass
 
@@ -2632,13 +3062,16 @@ def _interrupt_turn_of(ws) -> None:
         event.set()
 
 
-def _fail_pending_waits(owner=None):
+def _fail_pending_waits(owner=None, keep_relayed=False):
     """On WS disconnect, release that socket's waiting escalation/plan prompts
-    as denied (every socket's when owner is None)."""
+    as denied (every socket's when owner is None). keep_relayed leaves the
+    prompts of a turn that outlives its socket waiting for the next one."""
     for store, deny in ((_pending_approvals, lambda e: e.setdefault("approved", False)),
                         (_pending_plan_approvals, lambda e: e.__setitem__("mode", ""))):
         for key, entry in list(store.items()):
             if owner is not None and entry.get("owner", owner) != owner:
+                continue
+            if keep_relayed and entry.get("relay") is not None and not entry["relay"].done:
                 continue
             deny(entry)
             entry["event"].set()
@@ -2674,19 +3107,32 @@ async def _handle_chat(ws: WebSocket, msg: dict, A, C):
     _running.update(session=S, id=msg["_session_id"])
     interrupt = threading.Event()
     _turn_interrupts[id(ws)] = interrupt
+    relay = None
+    if msg.get("_keep") and _client_id.get():
+        _prune_relays()
+        relay = _relays[_client_id.get()] = _TurnRelay(_client_id.get(), msg["_session_id"], ws, interrupt)
+        msg["_relay"] = relay
     handed_off = [False]  # set the moment the agent thread owns the lock
     try:
         # Advisory only: the turn runs either way. Same scan as the CLI's do_chat.
         notice = _credential_notice(text, msg["_session_id"])
         if notice:
-            await ws.send_json(notice)
-        await _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C, S)
+            await _turn_send(ws, msg, notice)
+        await _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C, S,
+                                  **({"relay": relay} if relay else {}))
     finally:
         if not handed_off[0]:
-            if _turn_interrupts.get(id(ws)) is interrupt:
-                _turn_interrupts.pop(id(ws), None)
+            _drop_interrupt(interrupt)
             _running.clear()
             _TURN_LOCK.release()
+
+
+def _drop_interrupt(interrupt) -> None:
+    """Unregister a finished turn's Stop from every socket it was given to
+    (the one that started it, and any a resumed client attached)."""
+    for key, event in list(_turn_interrupts.items()):
+        if event is interrupt:
+            _turn_interrupts.pop(key, None)
 
 
 def _credential_notice(text: str, session_id: str):
@@ -2738,7 +3184,7 @@ def _record_turn_trace(C, S, query, trace, elapsed, interrupted=False):
             S.trace_path = ""
 
 
-async def _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C, S):
+async def _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C, S, relay=None):
     """The turn itself, under _TURN_LOCK. Once its thread starts, that thread
     owns the lock (handed_off[0] is True) and releases it when the turn ends.
     Every event carries session_id (the turn's chat), and every write goes to
@@ -2810,7 +3256,8 @@ async def _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C
 
     def emit(event: dict):
         event["session_id"] = session_id
-        asyncio.run_coroutine_threadsafe(ws.send_json(event), loop)
+        # Through the relay of a turn that outlives its socket (numbered and held).
+        asyncio.run_coroutine_threadsafe(relay.send(event) if relay else ws.send_json(event), loop)
 
     def spin(msg_str):
         elapsed = time.time() - turn_start
@@ -2877,7 +3324,7 @@ async def _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C
                  "description": scrub_markup(result)[:1000], "id": esc_id,
                  "session_id": session_id}
         entry = {"event": threading.Event(), "approved": False, "session_scope": False,
-                 "owner": id(ws), "session_id": session_id, "frame": frame}
+                 "owner": id(ws), "session_id": session_id, "frame": frame, "relay": relay}
         _pending_approvals[esc_id] = entry
         emit(dict(frame))
         entry["event"].wait(timeout=ESCALATION_WAIT_SECONDS)
@@ -2919,7 +3366,7 @@ async def _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C
         frame = {"type": "plan_approval", "plan": escalation_text[:2000], "id": plan_id,
                  "session_id": session_id, "source": "reply" if source == "reply" else "tool"}
         entry = {"event": threading.Event(), "mode": "", "owner": id(ws),
-                 "session_id": session_id, "frame": frame}
+                 "session_id": session_id, "frame": frame, "relay": relay}
         _pending_plan_approvals[plan_id] = entry
         emit(dict(frame))
         entry["event"].wait(timeout=PLAN_APPROVAL_WAIT_SECONDS)
@@ -2932,11 +3379,16 @@ async def _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C
         if answer.lstrip().startswith(_ERROR_ANSWER_PREFIXES):
             emit({"type": "error", "message": scrub_markup(answer.split("\n\nLatest tool result:", 1)[0])})
             return
-        emit({"type": "answer", "text": scrub_markup(answer),
-              "usage": {"seconds": elapsed, "tokens": tokens_ref[0],
-                        "context": C._estimate_context_pct(S)},
-              "rate_limit_status": A.current_rate_limit_status(
-                  C._active_provider_name())})
+        frame = {"type": "answer", "text": scrub_markup(answer),
+                 "usage": {"seconds": elapsed, "tokens": tokens_ref[0],
+                           "context": C._estimate_context_pct(S)},
+                 "rate_limit_status": A.current_rate_limit_status(
+                     C._active_provider_name())}
+        verdict = getattr(A, "LAST_VERDICT", None)
+        if isinstance(verdict, dict):
+            frame["verdict"] = {key: str(verdict.get(key) or "")
+                                for key in ("level", "reason", "assurance")}
+        emit(frame)
 
     # Run the agent in a thread to not block the event loop
     def _run():
@@ -2947,6 +3399,7 @@ async def _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C
             A._plan_on_step = _plan_on_step
             A._plan_on_escalation = _plan_on_escalation
             A._plan_on_approval = _plan_on_approval
+            A.LAST_VERDICT = None  # set again when this turn's answer is finished
             if getattr(S, "hold", False):
                 answer = A.reply_without_tools(
                     S.messages, kind="hold", trajectory_state=S.trajectory_state,
@@ -2962,6 +3415,8 @@ async def _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C
                     memory_run_id=S.name or None,
                     memory_source_channel="web",
                     memory_background=True,
+                    # Tool results (last output, stored outputs) stay with this chat.
+                    session_key=_tool_state_key(S),
                     spin=spin, on_calls=on_calls, on_tool=on_tool,
                     on_result=on_result, on_escalation=on_escalation,
                     on_answer=on_answer, on_token=on_token,
@@ -2999,8 +3454,7 @@ async def _handle_chat_locked(ws, text, attachments, interrupt, handed_off, A, C
             A._plan_on_step = None
             A._plan_on_escalation = None
             A._plan_on_approval = None
-            if _turn_interrupts.get(id(ws)) is interrupt:
-                _turn_interrupts.pop(id(ws), None)
+            _drop_interrupt(interrupt)
             _running.clear()
             _TURN_LOCK.release()
 
@@ -3035,7 +3489,11 @@ async def _handle_command(ws: WebSocket, msg: dict, A, C):
         # thread. Keep HTTP navigation serialized until that short command ends.
         await _acquire_session_view_lock()
     target_id = msg.get("session_id")
-    viewed = getattr(C, "S", None)
+    # A named client runs the command on its own view and gives C.S back after;
+    # a client without an id works on C.S as before.
+    client = _client_id.get()
+    legacy = getattr(C, "S", None)
+    viewed = _view(C) if client and legacy is not None else legacy
     if target_id or viewed is not None:
         msg["_session_id"] = (target_id if target_id and not navigation
                               else (_sid(viewed) if viewed is not None else ""))
@@ -3048,14 +3506,27 @@ async def _handle_command(ws: WebSocket, msg: dict, A, C):
                                 "result": "error: chat no longer exists",
                                 "session_id": target_id})
             return
-        C.S = target
+    elif navigation and client and viewed is not None:
+        # /new and /resume rewrite the Session in place; other clients viewing
+        # this chat keep it.
+        target = _detached_copy(viewed)
     else:
         target = viewed
+    # A named client's inline /plan runs a whole turn without the view lock, and
+    # that turn reads its chat from the frame, so C.S is left alone for it.
+    swapped = target is not None and (view_locked or not client)
+    if swapped:
+        C.S = target
     command_session = target
     try:
         await _handle_command_impl(ws, msg, A, C)
     finally:
-        if not navigation:
+        if client and swapped:
+            arrived = getattr(C, "S", None)
+            C.S = legacy
+            if navigation and arrived is not None and arrived is not viewed:
+                _client_arrives(C, viewed, arrived)
+        if not navigation and not client:
             # The user may have switched chats after queuing this command.
             # Keep that view while persisting any command-side session changes.
             if command_session is not None and getattr(C, "S", None) is command_session:

@@ -1,0 +1,43 @@
+{
+  "about": "API v1 as the mobile app and the mobile bridge use it. Endpoints, reply fields and socket message fields listed here must stay. Additions are fine; removing or renaming anything here is a v2 change. frames.json is a recorded chat turn from the app's own tests.",
+  "endpoints": [
+    ["GET", "/api/status"], ["GET", "/api/version"], ["GET", "/api/config"], ["GET", "/api/commands"],
+    ["GET", "/api/history"], ["GET", "/api/sessions"], ["GET", "/api/sessions/{name}"],
+    ["PATCH", "/api/sessions/{name}"], ["DELETE", "/api/sessions/{name}"],
+    ["POST", "/api/sessions/new"], ["POST", "/api/sessions/resume"],
+    ["GET", "/api/artifacts"], ["GET", "/api/artifacts/content"], ["GET", "/api/artifacts/file"],
+    ["GET", "/api/attachments"], ["POST", "/api/attachments"], ["DELETE", "/api/attachments/{attachment_id}"],
+    ["GET", "/api/mcp"], ["GET", "/api/memory/search"], ["GET", "/api/models/{provider}"],
+    ["GET", "/api/providers"], ["POST", "/api/mode"], ["POST", "/api/model/switch"],
+    ["GET", "/api/schedules"], ["GET", "/api/skills"], ["POST", "/api/skills/{name}/toggle"],
+    ["GET", "/api/tasks"], ["POST", "/api/tasks"], ["GET", "/api/tasks/{task_id}"],
+    ["DELETE", "/api/tasks/{task_id}"], ["POST", "/api/tasks/{task_id}/end"], ["POST", "/api/tasks/{task_id}/resume"]
+  ],
+  "reply_fields": {
+    "GET /api/sessions item": ["active", "id", "message_count", "name", "running", "updated", "updated_at"],
+    "POST /api/sessions/new": ["id", "name", "ok"],
+    "GET /api/history": ["messages", "name", "pending_approvals", "pending_plan_approvals", "running", "session_id"],
+    "GET /api/status": ["model", "provider", "context_pct", "permission_mode", "session_name", "session_id",
+                        "running_session", "last_usage", "temperature", "max_turns", "disabled_skills", "api"],
+    "GET /api/version": ["version", "engine_version", "features"]
+  },
+  "socket_messages": {
+    "answer": ["text", "usage", "rate_limit_status"],
+    "token": ["delta", "kind"],
+    "tool_calls": ["calls"],
+    "tool_start": ["name"],
+    "tool_result": ["name", "result"],
+    "spin": ["elapsed", "message", "tokens"],
+    "escalation": ["id", "change_type", "description", "tool_name"],
+    "plan_approval": ["id", "plan"],
+    "session_saved": ["name"],
+    "turn_complete": ["session_id"],
+    "hello": ["client_id", "session_id", "api"],
+    "session_updated": ["session_id"],
+    "error": ["message"],
+    "interrupted": [],
+    "notice": [],
+    "command_result": [],
+    "stream_reset": []
+  }
+}

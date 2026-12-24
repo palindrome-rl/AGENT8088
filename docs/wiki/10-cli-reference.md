@@ -16,6 +16,7 @@ usage: agent8088 [-h] [--version] [--full-auto]
                  [--gateway] [--gateway-setup] [--mcp-serve] [--mcp-http]
                  [--mcp-port PORT] [--mcp-host HOST]
                  [--web] [--web-port PORT] [--web-host HOST] [--web-dev]
+                 [--mobile] [--mobile-port PORT] [--mobile-stop]
                  [--prompt-file PATH]
                  [--logs [MODE]] [-n LIMIT] [--level LEVEL] [--subsystem SUBSYSTEM] [--json]
 ```
@@ -42,6 +43,11 @@ usage: agent8088 [-h] [--version] [--full-auto]
 | `--web-port PORT` | Web UI server port (default `8180`) |
 | `--web-host HOST` | Web UI bind host (default `127.0.0.1`); loopback only |
 | `--web-dev` | Run the web backend without serving built frontend files; use with Vite |
+| `--mobile` | Start mobile access: the engine plus the TLS bridge the Agent8088 mobile app pairs with (see `docs/mobile/README.md`) |
+| `--mobile-port PORT` | Port phones connect to (default `8188`) |
+| `--mobile-home DIR` | Folder for the bridge's certificate, paired phones and extra agents |
+| `--mobile-interface IP` | Network address the pairing code offers first |
+| `--mobile-stop` | Stop a running `agent8088 --mobile` |
 | `--prompt-file PATH` | Run one headless turn using the entire UTF-8 file as the task, then exit. Implies full-auto: use only in a trusted, isolated environment that supplies a disposable task container. |
 | `--logs [MODE]` | Print the operational log; pass `follow` to tail it in real time. Bare `--logs` prints the last `--limit` lines and exits |
 | `-n`, `--limit LIMIT` | With `--logs`: number of lines to print (default 50) |
@@ -338,6 +344,7 @@ message — otherwise `/help` would be a free channel for flooding the gateway.
 |---|---|
 | `AGENT8088_CONFIG` | Config file path (`/nonexistent` forces packaged defaults) |
 | `AGENT8088_HOME` | Data directory |
+| `AGENT8088_SYSTEM_SCHEDULES` | `1` with `AGENT8088_HOME`: schedules are registered with the OS and run with that home (set by `--mobile` for extra agents) |
 | `AGENT8088_CLI_ANYTHING_HOME` | Optional override for the isolated CLI-Anything runtime directory |
 | `AGENT8088_PROVIDER` | Active provider |
 | `AGENT8088_PERMISSION` | Starting permission mode (`readonly` or `full-auto`; `plan-only` falls back to `readonly`) |

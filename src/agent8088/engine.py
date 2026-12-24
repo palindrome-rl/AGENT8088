@@ -7,7 +7,7 @@ A single shared agent loop (run_agent) drives both modes:
   - one-shot / headless mode (query as args, optional --trace)
 """
 import ast, asyncio, hashlib, math, operator, random, signal, sys, subprocess, json, re, os, shlex, shutil, stat, tempfile, threading, time, uuid, atexit, warnings, urllib.error, urllib.parse, urllib.request, platform, zipfile  # readline enables input history
-from collections import Counter
+from collections import Counter, OrderedDict
 import fnmatch
 import inspect
 import queue
@@ -4203,8 +4203,15 @@ def _length_retry_extra_body(provider_name: str) -> dict:
     return {"reasoning_effort": "none"}
 
 
-def _resolve_temperature(provider_name: str, temperature: float) -> float:
+_TEMPERATURE_OMIT = frozenset({"omit", "none", "off", "default"})
+
+
+def _resolve_temperature(provider_name: str, temperature: float | None) -> float | None:
     """provider.<name>.temperature overrides the session/global value.
+
+    ``omit`` (or ``none``/``off``/``default``) sends no temperature at all, for
+    models that reject any sampling value, so the provider's own default applies.
+    None means "send none".
 
     The session default (0.1) is sent on every request regardless of
     provider, which silently overrides a server's own tuned default (e.g.
@@ -4217,6 +4224,8 @@ def _resolve_temperature(provider_name: str, temperature: float) -> float:
     raw = str(profile.get("temperature") or "").strip()
     if not raw:
         return temperature
+    if raw.lower() in _TEMPERATURE_OMIT:
+        return None
     try:
         return float(raw)
     except ValueError:
@@ -4244,8 +4253,10 @@ def _create_completion(client, messages, tools, max_tokens=2000, system_prompt=N
             raise RuntimeError("LiteLLM provider selected; run `pip install litellm`.") from e
         kwargs = {
             "model": selected_model, "messages": full_messages, "max_tokens": max_tokens,
-            "temperature": temperature, "stream": on_token is not None, **penalties,
+            "stream": on_token is not None, **penalties,
         }
+        if temperature is not None:
+            kwargs["temperature"] = temperature
         if thinking == "length_retry" and not _skip_optional:
             # LiteLLM translates the native reasoning dial for its adapters.
             # Provider-specific wire fields remain in extra_body instead.
@@ -4317,9 +4328,10 @@ def _create_completion(client, messages, tools, max_tokens=2000, system_prompt=N
         return _build_response("".join(collected), tool_chunks, finish_reason,
                                "".join(collected_reasoning))
     request_options = dict(
-        model=selected_model, messages=full_messages, max_tokens=max_tokens,
-        temperature=temperature, **penalties,
+        model=selected_model, messages=full_messages, max_tokens=max_tokens, **penalties,
     )
+    if temperature is not None:
+        request_options["temperature"] = temperature
     if timeout is not None:
         request_options["timeout"] = timeout
     if _native_tools_enabled(tools, provider_name):
@@ -15693,6 +15705,9 @@ def _windows_task_script(identifier: str, task: str) -> Path:
         f"Set-Location -LiteralPath '{cwd}'\n"
         # No operator is present for a scheduled run — see cron_mode.
         "$env:AGENT8088_UNATTENDED = '1'\n"
+        + "".join(f"$env:{name} = '{value.replace(chr(39), chr(39) * 2)}'\n"
+                  for name, value in _schedule_env().items())
+        +
         f"$prompt = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{prompt}'))\n"
         f"$prompt | & '{agent}'\n"
     )
@@ -15709,7 +15724,37 @@ def _schedule_isolation_active() -> bool:
     means: record the schedule in the home-local registry and say plainly
     that nothing was registered with the OS.
     """
-    return bool(os.environ.get("AGENT8088_HOME"))
+    return bool(os.environ.get("AGENT8088_HOME")) and not _system_schedules_for_home()
+
+
+def _system_schedules_for_home() -> bool:
+    """An agent with a home of its own that still schedules for real.
+
+    The mobile bridge runs every extra agent with its own AGENT8088_HOME. That
+    is not a scratch home, but it made every schedule such an agent added a
+    home-local record that nothing ever ran. The bridge sets
+    AGENT8088_SYSTEM_SCHEDULES=1 for them: the schedule is registered with the
+    OS and the scheduled run is started with this agent's own home."""
+    return bool(os.environ.get("AGENT8088_HOME")) and os.environ.get("AGENT8088_SYSTEM_SCHEDULES") == "1"
+
+
+def _schedule_env() -> dict:
+    """The variables a scheduled run needs to be this same agent: its home and
+    its config, when they were set. Empty for the default home."""
+    if not _system_schedules_for_home():
+        return {}
+    return {name: os.environ[name] for name in ("AGENT8088_HOME", "AGENT8088_CONFIG")
+            if os.environ.get(name)}
+
+
+def _cron_line_is_ours(line: str) -> bool:
+    """A crontab entry this agent added. Agents with a home of their own share
+    the user's crontab, so each lists and removes only the entries started
+    with its own home; the default agent only those started without one."""
+    home = _schedule_env().get("AGENT8088_HOME")
+    if home:
+        return f"AGENT8088_HOME={shlex.quote(home)} ".replace("%", r"\%") in line
+    return "AGENT8088_HOME=" not in line
 
 
 def _exec_windows_cron(action: str, schedule: str = "", task: str = "",
@@ -15731,8 +15776,11 @@ def _exec_windows_cron(action: str, schedule: str = "", task: str = "",
             schedule_args = _windows_schedule_args(fields or [])
         except ValueError as exc:
             return f"Unsupported Windows schedule ({exc})."
+        # An agent with a home of its own gets ids of its own, so two agents
+        # scheduling the same task in the same folder do not replace each other.
+        home = _schedule_env().get("AGENT8088_HOME", "")
         identifier = hashlib.sha256(
-            f"{schedule}\0{task}\0{SHELL_CWD}".encode("utf-8")
+            (f"{schedule}\0{task}\0{SHELL_CWD}" + (f"\0{home}" if home else "")).encode("utf-8")
         ).hexdigest()[:16]
         task_name = f"{_WINDOWS_TASK_PREFIX}{identifier}"
         try:
@@ -15946,17 +15994,19 @@ def _exec_cron(args: dict) -> str:
         current, error = read_crontab()
         if error:
             return error
-        entries = [line for line in current.splitlines() if _CRON_MARKER in line]
+        entries = [line for line in current.splitlines()
+                   if _CRON_MARKER in line and _cron_line_is_ours(line)]
         return "\n".join(entries) or "No scheduled tasks."
 
     if action == "add":
         agent = shutil.which("agent8088") or "agent8088"
+        own_env = "".join(f"{name}={shlex.quote(value)} " for name, value in _schedule_env().items())
         # AGENT8088_UNATTENDED tells the engine there is no operator to answer an
         # approval prompt, so gated actions resolve from cron_mode instead of
         # emitting an ESCALATION_REQUEST nobody will ever see.
         entry = (f"{schedule} cd {shlex.quote(str(_scheduled_task_cwd()))} && "
                  f"printf '%s\\n' {shlex.quote(task)} | "
-                 f"AGENT8088_UNATTENDED=1 {shlex.quote(agent)} {_CRON_MARKER}")
+                 f"{own_env}AGENT8088_UNATTENDED=1 {shlex.quote(agent)} {_CRON_MARKER}")
         # Cron parses percent signs before the shell, including quoted ones.
         entry = entry.replace("%", r"\%")
         current, error = read_crontab()
@@ -15974,7 +16024,7 @@ def _exec_cron(args: dict) -> str:
             return error
         payload = "\n".join(
             line for line in current.splitlines()
-            if _cron_entry_task(line) != task
+            if _cron_entry_task(line) != task or not _cron_line_is_ours(line)
         )
         if payload:
             payload += "\n"
@@ -21215,9 +21265,14 @@ _document_usage_lock = threading.Lock()
 
 def run_agent(messages, *, budget=None, memory_identity=None, memory_run_id=None,
               memory_source_channel="", memory_background=False, memory_capture=True,
-              trajectory_state=None, on_trajectory_state=None, **kwargs):
+              trajectory_state=None, on_trajectory_state=None, session_key=None, **kwargs):
     """Run one agent turn under a resource budget. See _run_agent_loop for the
     full hook documentation — every keyword is forwarded to it unchanged.
+
+    session_key names the conversation this turn belongs to. The outermost turn
+    switches the engine's per-session tool state to it (activate_session_state),
+    so one chat never reads another chat's last output or stored outputs. None
+    leaves the state as it is, for callers that run inside an existing turn.
 
     This thin wrapper exists so `_active_budget` is published for the duration
     of the turn (subagents and plan steps read it, since there is no way to
@@ -21232,6 +21287,8 @@ def run_agent(messages, *, budget=None, memory_identity=None, memory_run_id=None
     neither recalls nor writes.
     """
     global _active_budget, _result_view_window, _run_start_files
+    if session_key is not None and _active_budget is None and not kwargs.get("depth"):
+        activate_session_state(session_key)
     previous_start_files = _run_start_files
     previous_view_window = _result_view_window
     if _active_budget is None:
@@ -21420,6 +21477,51 @@ def run_agent(messages, *, budget=None, memory_identity=None, memory_run_id=None
 # Full tool outputs, kept whole so the elided middle stays retrievable. Bounded
 # because a long session would otherwise hold every byte any command printed.
 _OUTPUT_STORE = tool_output.OutputStore()
+
+
+# ---------------------------------------------------------------------------
+# Tool state per session
+# ---------------------------------------------------------------------------
+# The last tool's output, its name, the last write's diff and the stored outputs
+# belong to one conversation. They are module globals because the CLI, the web
+# server and many tests read them as attributes, so instead of moving them the
+# active session's values live in the globals and the others wait here. A run
+# for a different session swaps them (activate_session_state). Without this, a
+# new chat could call last_output, or read a stored ref, and see another chat's
+# results. One turn runs at a time in every front end, so a swap never races.
+_SESSION_STATE_LIMIT = 32
+_session_states: "OrderedDict[str, tuple]" = OrderedDict()
+_session_state_key = ""
+
+
+def _fresh_session_state() -> tuple:
+    return "", "", [], tool_output.OutputStore()
+
+
+def activate_session_state(key) -> None:
+    """Make `key`'s tool state the active one, keeping the current session's
+    state to come back to. A session seen for the first time starts empty."""
+    global _session_state_key, _last_tool_output, _last_tool_name, _last_write_diff, _OUTPUT_STORE
+    key = str(key or "")
+    if key == _session_state_key:
+        return
+    _session_states[_session_state_key] = (_last_tool_output, _last_tool_name, _last_write_diff, _OUTPUT_STORE)
+    _session_states.move_to_end(_session_state_key)
+    restored = _session_states.pop(key, None) or _fresh_session_state()
+    _last_tool_output, _last_tool_name, _last_write_diff, _OUTPUT_STORE = restored
+    _session_state_key = key
+    while len(_session_states) > _SESSION_STATE_LIMIT:
+        _session_states.popitem(last=False)
+
+
+def forget_session_state(key) -> None:
+    """Drop `key`'s tool state: a reset chat keeps its id but starts clean."""
+    global _last_tool_output, _last_tool_name, _last_write_diff, _OUTPUT_STORE
+    key = str(key or "")
+    if key == _session_state_key:
+        _last_tool_output, _last_tool_name, _last_write_diff, _OUTPUT_STORE = _fresh_session_state()
+    else:
+        _session_states.pop(key, None)
 
 # Verdicts read from command output, kept outside the message list. Tool results
 # get clamped and eventually compacted away; this record does not, so "the suite
@@ -24655,6 +24757,22 @@ def _removed_start_files_note(trajectory) -> str:
             f"removed or moved ({names}).")
 
 
+# The verdict of the last finished answer, for clients that want it as data rather than parsing the notes
+# (web_server adds it to the answer message). None until an answer is finished; callers reset it per turn.
+LAST_VERDICT: dict | None = None
+
+
+def _remember_verdict(trajectory, level: str, why: str) -> None:
+    global LAST_VERDICT
+    LAST_VERDICT = {
+        # "verified", "partly_verified", "not_verified", "could_not_verify", or "" when nothing was changed
+        "level": level.lower().replace(" ", "_"),
+        "reason": why,
+        # Evidence after the last change: "tested", "exercised", "inspected", "unchecked", "failed" or "".
+        "assurance": (trajectory.assurance() or "") if trajectory is not None else "",
+    }
+
+
 def _with_task_notes(answer: str, trajectory, *, read_only: bool = False, model_reply: str | None = None) -> str:
     """The controller's end-of-run notes, on every way a run can finish: an
     unverified change, the task-state review, and where any writes landed.
@@ -24723,9 +24841,10 @@ def _with_task_notes(answer: str, trajectory, *, read_only: bool = False, model_
         notes.append(location_note)
     for note in notes:
         answer += f"\n\n{note}"
+    level, why = _verdict(trajectory, model_reply)
+    _remember_verdict(trajectory, level, why)
     if not NOT_VERIFIED_HEADLINE or answer.startswith("NOT VERIFIED:"):
         return answer
-    level, why = _verdict(trajectory, model_reply)
     if level == "NOT VERIFIED":
         # The one level that goes above the reply: something is wrong, and a reader must see it first.
         return f"NOT VERIFIED: {why}. Details are in the notes at the end.\n\n" + answer
