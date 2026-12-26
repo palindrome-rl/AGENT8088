@@ -8,6 +8,12 @@ All notable changes to Agent8088 are recorded here. The format follows
 
 ### Fixed
 
+- `provider.<name>.max_completion_tokens` above the model profile's cap did nothing: a provider set to 32,768 was still
+  asked for 20,000 tokens per call on a model given the fallback profile. A value the user set (config or `/limits`)
+  now raises the first-call cap. `initial_completion_cap`, when set, still decides, and probed values do not count.
+- After repeated cut-offs, a retry that asked for thinking off was given a smaller reply limit even when the endpoint
+  kept reasoning, so it was cut off again and the run gave up. Once a reply shows the endpoint still reasons with
+  thinking off, later retries keep the full limit (a detected repetition loop still gets the small one).
 - Semantic memory recall was off on many fresh installs, and the advice given was wrong. The installers pulled the
   embedding model only when Ollama was already installed and running: an installed but stopped Ollama made the pull
   fail, and a machine without Ollama got keyword-only recall with no word about it. The runtime warning then said

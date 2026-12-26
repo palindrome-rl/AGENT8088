@@ -3796,7 +3796,17 @@ def _parse_rate_limit_headers(provider_name: str, headers) -> dict | None:
         return None
 
 
-def _output_cap_defaults(context: int, profile=None) -> tuple[int, int, int]:
+def _configured_reply_limit(provider_name: str) -> int:
+    """provider.<name>.max_completion_tokens as the user set it (config or /limits), else 0.
+
+    A value a probe wrote is what the server can do, not what the user asked for, so it does not count."""
+    value = (PROVIDERS.get(provider_name) or {}).get("max_completion_tokens")
+    if value in (None, "") or _probe_owned(provider_name, "max_completion_tokens") is not None:
+        return 0
+    return _positive_int(value, 0)
+
+
+def _output_cap_defaults(context: int, profile=None, configured_limit: int = 0) -> tuple[int, int, int]:
     """(first-call cap, floor after a cut-off, cap with thinking off) for a context window.
 
     With a model profile (model_profiles.py) the first-call cap is the profile's thinking cap and the floor and the
@@ -3805,16 +3815,18 @@ def _output_cap_defaults(context: int, profile=None) -> tuple[int, int, int]:
     that (at least 2048) and the thinking-off cap equals the floor. A 32K context gives 8192 / 4096 / 4096, the
     old fixed values; 64K and above give 16384 / 8192 / 8192. initial_completion_cap, main_llm_min_tokens and
     thinking_off_max_tokens each override their own value; initial_completion_cap=0 keeps meaning "no cap".
+    configured_limit (_configured_reply_limit) raises the first-call cap when it is higher: a user who set it
+    asked for replies that long. initial_completion_cap, when set, still decides.
     """
     if profile is not None:
-        first = INITIAL_COMPLETION_CAP if _INITIAL_CAP_SET else profile.thinking_cap
+        first = INITIAL_COMPLETION_CAP if _INITIAL_CAP_SET else max(profile.thinking_cap, configured_limit)
         floor = MAIN_LLM_MIN_TOKENS if _MIN_TOKENS_SET else profile.nonthinking_cap
         if first:
             floor = min(floor, first)
         off = THINKING_OFF_MAX_TOKENS if _THINKING_OFF_SET else profile.nonthinking_cap
         return first, floor, off
     scaled = max(2048, min(16384, int(context or 0) // 4)) if context else 8192
-    first = INITIAL_COMPLETION_CAP if _INITIAL_CAP_SET else scaled
+    first = INITIAL_COMPLETION_CAP if _INITIAL_CAP_SET else max(scaled, configured_limit)
     floor = MAIN_LLM_MIN_TOKENS if _MIN_TOKENS_SET else max(2048, scaled // 2)
     if first:
         floor = min(floor, first)
@@ -3885,7 +3897,8 @@ _OUTPUT_PROFILE_SEEN: dict = {}
 _CAP_OVERRIDE_WARNED: set = set()
 
 
-def _cap_in_force(initial_cap: int, completion_limit: int, *, profile_set: bool, config_set: bool) -> tuple[int, str]:
+def _cap_in_force(initial_cap: int, completion_limit: int, *, profile_set: bool, config_set: bool,
+                  configured_limit: int = 0) -> tuple[int, str]:
     """(the cap an ordinary call is given, where it comes from).
 
     The lower of the first-call cap and the model's completion limit wins. Named so the trace and the log say the
@@ -3894,6 +3907,8 @@ def _cap_in_force(initial_cap: int, completion_limit: int, *, profile_set: bool,
     if initial_cap and (not completion_limit or initial_cap <= completion_limit):
         if config_set:
             return initial_cap, "initial_completion_cap in config"
+        if configured_limit and initial_cap == configured_limit:
+            return initial_cap, "the provider's max_completion_tokens"
         return initial_cap, "model profile" if profile_set else "context window"
     return completion_limit, "the model's completion limit"
 
@@ -4018,6 +4033,13 @@ def _note_reply_thinking(model_name: str, message, response=None) -> None:
     reasoned = bool(_extract_reasoning(message).strip()) or tokens > 0
     seen, count = _THINKING_REPLIES.get(model_name, (0, 0))
     _THINKING_REPLIES[model_name] = (seen + 1, count + int(reasoned))
+
+
+def _reasoned_at_length(message, response=None) -> bool:
+    """Whether a reply carries real reasoning, not the few stray tokens some servers report with thinking off."""
+    details = getattr(getattr(response, "usage", None), "completion_tokens_details", None)
+    tokens = int(getattr(details, "reasoning_tokens", 0) or 0) if details is not None else 0
+    return tokens > 256 or len(_extract_reasoning(message)) > 1000
 
 
 def _active_output_profile(model_name: str, provider_name: str = "", client_obj=None):
@@ -25030,6 +25052,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
     thinking_off_retry = False  # next retry runs with thinking off (empty / reasoning-heavy cut-off)
     last_cutoff_kind = ""       # kind of the last cut-off
     thinking_sticky_left = 0    # ordinary calls still to run with thinking off after a reasoning-only cut-off
+    thinking_off_ignored: set = set()  # (provider, model) seen reasoning on a call that asked for thinking off
     profile_traced = ""         # the output limits the trace already names
     if trace is not None and depth == 0:
         trace.append({"turn": 0, "type": "run_mode", "mode": RUN_MODE})   # results from the two modes are never mixed
@@ -25342,19 +25365,23 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
         output_profile, profile_line = _active_output_profile(
             loop_model or MODEL_NAME, loop_provider or ACTIVE_PROVIDER or DEFAULT_PROVIDER or "",
             loop_client or client)
-        initial_cap, min_tokens, thinking_off_cap = _output_cap_defaults(turn_context_window, output_profile)
+        configured_limit = _configured_reply_limit(loop_provider or ACTIVE_PROVIDER or DEFAULT_PROVIDER or "")
+        initial_cap, min_tokens, thinking_off_cap = _output_cap_defaults(
+            turn_context_window, output_profile, configured_limit)
         if output_profile is not None:
             # The number a reply is really cut at, and why: the profile's own cap is not it when config or the
             # model's completion limit is lower.
             cap_now, cap_source = _cap_in_force(initial_cap, turn_completion_limit,
-                                                profile_set=True, config_set=_INITIAL_CAP_SET)
+                                                profile_set=True, config_set=_INITIAL_CAP_SET,
+                                                configured_limit=configured_limit)
             _warn_cap_below_profile(str(loop_model or MODEL_NAME), cap_now, cap_source, output_profile)
             cap_line = f"{profile_line}; cap in force {cap_now} ({cap_source})"
         # The cap an ordinary reply really gets, profile or not: a low one is shown to the user once and stated to
         # the model in this round's system prompt, so it writes in parts instead of being cut off again and again.
         ordinary_cap, ordinary_source = _cap_in_force(initial_cap, turn_completion_limit,
                                                       profile_set=output_profile is not None,
-                                                      config_set=_INITIAL_CAP_SET)
+                                                      config_set=_INITIAL_CAP_SET,
+                                                      configured_limit=configured_limit)
         _report_output_limit(ordinary_cap, ordinary_source, loop_provider or ACTIVE_PROVIDER or DEFAULT_PROVIDER or "",
                              str(loop_model or MODEL_NAME))
         budget_line = _output_budget_prompt(ordinary_cap)
@@ -25377,8 +25404,13 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
         # runs only when adaptive_completion_cap is set explicitly.
         if initial_cap and (output_profile is None or (_ADAPTIVE_SET and ADAPTIVE_COMPLETION_CAP)):
             normal_cap = _adaptive_first_cap(recent_call_tokens, normal_cap, min_tokens)
+        # An endpoint that reasons on despite thinking-off needs the same room as before: a smaller cap would only
+        # cut it off sooner. A loop keeps the small cap either way: more room only repeats it.
+        served = (loop_provider or ACTIVE_PROVIDER or DEFAULT_PROVIDER or "", str(loop_model or MODEL_NAME))
+        still_thinks = served in thinking_off_ignored and last_cutoff_kind != "loop"
+        restore_cap = bool(still_thinks and length_retries and last_cutoff_kind in ("empty", "prose"))
         turn_max_tokens = (
-            normal_cap if not length_retries or keep_full_cap else
+            normal_cap if not length_retries or keep_full_cap or restore_cap else
             min(turn_completion_limit,
                 max(min_tokens, cap_hint, min(turn_completion_limit, 2 * last_call_tokens)))
         )
@@ -25394,13 +25426,13 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
         sticky_only = bool(thinking_sticky_left) and not retry_kwargs
         if sticky_only:
             retry_kwargs = {"thinking": "length_retry"}
-            if output_profile is not None:
+            if output_profile is not None and not still_thinks:
                 # Thinking is off: the model's non-thinking cap, which is what the old normal cap came to (8,192).
                 turn_max_tokens = min(turn_max_tokens, thinking_off_cap)
             if trace is not None:
                 trace.append({"turn": turn, "type": "retry_mode", "mode": "sticky_thinking_off",
                               "calls_left": thinking_sticky_left, "max_tokens": turn_max_tokens})
-        if retry_kwargs and not sticky_only and last_cutoff_kind != "tool_call":
+        if retry_kwargs and not sticky_only and last_cutoff_kind != "tool_call" and not still_thinks:
             # Thinking is off for this call, so it only has to write a short answer
             # or one call: use the context-scaled/configured thinking-off cap
             # (or a lower initial completion cap).
@@ -25409,6 +25441,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
         if length_retries and trace is not None:
             trace.append({"turn": turn, "type": "retry_mode",
                           "mode": ("kept_reasoning" if keep_full_cap else
+                                   "full_cap_still_thinking" if restore_cap else
                                    "reduced_thinking" if retry_kwargs else "small_cap"),
                           "max_tokens": turn_max_tokens})
         call_started = time.monotonic()
@@ -25586,6 +25619,11 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
         message = response.choices[0].message
         if budget:
             budget.add_usage(response, text=(message.content or ""))
+        if retry_kwargs and served not in thinking_off_ignored and _reasoned_at_length(message, response):
+            thinking_off_ignored.add(served)
+            _log.warning("%s still reasons with thinking off; keeping the full reply limit on retries", served[1])
+            if trace is not None:
+                trace.append({"turn": turn, "type": "thinking_off_ignored", "model": served[1]})
         _record_prompt_calibration(messages, round_system_prompt, response,
                                    loop_provider or ACTIVE_PROVIDER or DEFAULT_PROVIDER,
                                    loop_model or MODEL_NAME)
