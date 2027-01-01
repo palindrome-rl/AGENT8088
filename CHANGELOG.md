@@ -8,6 +8,12 @@ All notable changes to Agent8088 are recorded here. The format follows
 
 ### Fixed
 
+- In a disposable container (`AGENT8088_DISPOSABLE_CONTAINER=1`) servers a run started could be lost. A command that
+  started a server with `&` and then reached its time limit took the server down with it: now only the rest of the
+  command is stopped, and the model is told which servers are still up. A server that logged to its command's output
+  failed on its next log line once the run ended: its output is now kept open. `service_start` refused to work
+  without a sandbox: there the service now runs in the container directly and stays up after the run
+  (`services_keep_after_exit=0` stops it). Nothing changes outside a disposable container.
 - `provider.<name>.max_completion_tokens` above the model profile's cap did nothing: a provider set to 32,768 was still
   asked for 20,000 tokens per call on a model given the fallback profile. A value the user set (config or `/limits`)
   now raises the first-call cap. `initial_completion_cap`, when set, still decides, and probed values do not count.

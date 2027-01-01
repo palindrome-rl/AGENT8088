@@ -144,6 +144,11 @@ answers on its port; `service_status`, `service_logs` and `service_stop` manage 
   All stop when the session ends; a session that crashed leaves a record, and the
   next one stops what it left running.
 - `services=0` turns the tools off.
+- **In a disposable container** (`AGENT8088_DISPOSABLE_CONTAINER=1`, see
+  [Permissions and security](03-permissions-and-security.md)) the container is the
+  sandbox, so a service runs in it directly and needs no sandbox backend. It stays
+  up after the run ends, because the work is often checked only then.
+  `services_keep_after_exit=0` stops it with the run.
 
 `run_with_service` is the one-command form: it starts the server, waits until its
 port answers (45 s at most), runs one check command (120 s by default, 280 s at
