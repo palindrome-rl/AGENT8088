@@ -6,6 +6,15 @@ All notable changes to Agent8088 are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Two settings for what the model sees of its own earlier replies, both off by default and both settable per provider.
+  `reasoning_replay=1` sends the reasoning behind each earlier reply back with it: until now it was always dropped, so
+  a model that reasons before every tool call started each round without what it had worked out.
+  `native_tool_history=1` sends earlier tool calls and results as `tool_calls` and `tool` messages instead of as text.
+  Reasoning that was cut off or stopped as a loop is never sent back, another model never receives it, and a provider
+  that refuses either form is sent plain text.
+
 ### Fixed
 
 - `provider.<name>.max_completion_tokens` above the model profile's cap did nothing: a provider set to 32,768 was still

@@ -2201,8 +2201,9 @@ def _with_command_log(sid: str, messages: list) -> list:
 
 
 def _history_message(message: dict) -> dict:
-    """Hide model-only attachment instructions while preserving file chips."""
-    public = dict(message)
+    """Hide model-only attachment instructions and the loop's own keys (kept reasoning, call ids) while preserving
+    file chips."""
+    public = {key: value for key, value in message.items() if not str(key).startswith("_")}
     content = public.get("content")
     if isinstance(content, list):
         # An image turn (web attachment or the CLI's /image): show its text,
