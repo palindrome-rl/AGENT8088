@@ -309,6 +309,10 @@ sandbox_runtime_version=0.0.73
 # 127.0.0.1 (on Docker and Linux only there; on Windows native and macOS a service
 # that binds 0.0.0.0 is reachable from the network). 0 turns the tools off.
 # services=1
+# In a disposable container (AGENT8088_DISPOSABLE_CONTAINER=1) services run in the
+# container directly and stay up after the run ends. 0 stops them with the run.
+# Everywhere else they always end with the session.
+# services_keep_after_exit=1
 # Variables that look like secrets (names with TOKEN, SECRET, PASSWORD, API_KEY,
 # CREDENTIALS, ...) are removed from the environment of sandboxed commands, so
 # code the model runs cannot read a token set in your shell. Name any a task

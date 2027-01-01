@@ -133,6 +133,13 @@ grant unlocks them.
 > `_is_sensitive_path`, `_is_shell_startup_file`, `_dangerous_git_args`, the
 > unrecoverable-command check). Never set it on a machine with real credentials
 > or history.
+>
+> Servers are also left running there. When a command reaches its time limit, or
+> the run is stopped, a server the command had started in the background (`server &`,
+> listening on a TCP port) stays up and the model is told its name, pid and port;
+> the rest of the command is stopped. Services started with `service_start` stay up
+> after the run unless `services_keep_after_exit=0`. Anywhere else a stopped command
+> goes as a whole and services end with the session.
 
 ### 1. Credential files
 

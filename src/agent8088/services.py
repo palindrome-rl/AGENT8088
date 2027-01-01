@@ -11,7 +11,8 @@ reached from the host on its own port:
     stop     end it and everything it started
 
 Each service belongs to its owner (the main agent, or a child agent later), and an owner sees and stops only its own.
-At most MAX_SERVICES run at once. Everything still running is stopped when the session ends, and a session that died
+At most MAX_SERVICES run at once. Everything still running is stopped when the session ends, unless its launcher
+marked it to be kept (a disposable container, where the service is part of the work), and a session that died
 without stopping its services leaves a record, so the next session stops them (`reap_stale`).
 
 This module knows nothing about sandboxes: the engine passes a launcher for the active backend that starts the
@@ -45,6 +46,7 @@ class Handle:
     containers: list = field(default_factory=list)   # Docker containers to remove after a crash
     note: str = ""                                   # how the host reaches it (shown in status)
     ready: Callable[[], bool] | None = None          # does it answer? (default: something listens on host_port)
+    keep: bool = False                               # leave it running when the session ends
 
 
 @dataclass
@@ -206,8 +208,10 @@ class Registry:
             pass
         return service
 
-    def stop_all(self, owner: str | None = None) -> list[str]:
-        names = [s.name for s in list(self.services.values()) if owner is None or s.owner == owner]
+    def stop_all(self, owner: str | None = None, kept: bool = True) -> list[str]:
+        """Stop every service; kept=False leaves those started to outlive the session."""
+        names = [s.name for s in list(self.services.values())
+                 if (owner is None or s.owner == owner) and (kept or not s.handle.keep)]
         return [name for name in names if self.stop(name)]
 
     # --- reading ----------------------------------------------------------------------------------------
@@ -243,7 +247,7 @@ class Registry:
 
     def _save(self) -> None:
         mine = [{"owner_pid": self.pid, "name": s.name, "pid": s.handle.pid, "containers": list(s.handle.containers)}
-                for s in self.services.values()]
+                for s in self.services.values() if not s.handle.keep]   # a kept one is no leftover to clean up
         others = [r for r in self._records() if r.get("owner_pid") != self.pid]
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)

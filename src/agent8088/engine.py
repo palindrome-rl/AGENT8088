@@ -7447,7 +7447,10 @@ def _kill_detached_process(process):
     close() blocks on the same lock the still-running drain() thread holds
     inside its blocked stdout.read() - so the whole CLI hangs until the
     orphaned child eventually exits on its own.
+
+    Returns the background servers that were left running (_stop_command).
     """
+    kept = []
     if sys.platform == "win32":
         subprocess.run(
             ["taskkill", "/F", "/T", "/PID", str(process.pid)],
@@ -7455,7 +7458,7 @@ def _kill_detached_process(process):
         )
     else:
         try:
-            os.killpg(process.pid, signal.SIGKILL)
+            kept = _stop_command(process)
         except ProcessLookupError:
             pass
     try:
@@ -7463,6 +7466,7 @@ def _kill_detached_process(process):
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait()
+    return kept
 
 
 # Variables that let a child process open an interactive prompt of its own.
@@ -7505,8 +7509,153 @@ _RUNNING_COMMANDS = set()
 _RUNNING_COMMANDS_LOCK = threading.Lock()
 
 
+def _ignores_sigint(pid: int) -> bool:
+    """A shell without job control starts `cmd &` with SIGINT ignored, and most programs leave it that way."""
+    try:
+        with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as handle:
+            for line in handle:
+                if line.startswith("SigIgn:"):
+                    return bool(int(line.split()[1], 16) & (1 << (signal.SIGINT - 1)))
+    except (OSError, ValueError, IndexError):
+        pass
+    return False
+
+
+def _pipe_of(pid: int, fd: int) -> str:
+    try:
+        target = os.readlink(f"/proc/{pid}/fd/{fd}")
+    except OSError:
+        return ""
+    return target if target.startswith("pipe:") else ""
+
+
+def _process_connections(proc) -> list:
+    # psutil 6 renamed connections() and deprecated the old name.
+    listing = proc.net_connections if hasattr(proc, "net_connections") else proc.connections
+    return listing(kind="inet")
+
+
+def _background_servers(process) -> tuple:
+    """(pids, labels): the jobs a shell command put in the background that listen on a TCP port.
+
+    Only what the command itself left running beside its foreground program counts. The foreground program is the
+    shell's newest child, with whatever pipes into it; a test run that started its own server is one program, and
+    goes as a whole. When the shell replaced itself with the last command, only children started with SIGINT ignored
+    are background jobs. Anything unclear is treated as foreground.
+    """
+    import psutil
+    group = process.pid
+    members = {}
+    for proc in psutil.process_iter():
+        try:
+            if os.getpgid(proc.pid) == group and proc.status() != psutil.STATUS_ZOMBIE:
+                members[proc.pid] = (proc.ppid(), proc.create_time(), proc)
+        except (psutil.Error, OSError):
+            continue
+    direct = sorted((pid for pid, (parent, _, _) in members.items() if parent == group),
+                    key=lambda pid: (members[pid][1], pid))
+    try:
+        is_shell = members[group][2].name() in ("bash", "sh", "dash")
+    except (KeyError, psutil.Error):
+        is_shell = False
+    if not is_shell:
+        foreground = {pid for pid in direct if not _ignores_sigint(pid)}
+    elif direct and not _ignores_sigint(direct[-1]):
+        foreground = {direct[-1]}
+        for pid in reversed(direct[:-1]):           # server | tee log: one pipeline, one program
+            out = _pipe_of(pid, 1)
+            if out and any(out == _pipe_of(reader, 0) for reader in foreground):
+                foreground.add(pid)
+    else:
+        foreground = set()                          # the shell is only waiting for its background jobs
+    roots = [pid for pid, (parent, _, _) in members.items()
+             if pid != group and pid not in foreground and (parent == group or parent not in members)]
+    keep, labels = set(), []
+    for root in roots:
+        tree, todo = [], [root]
+        while todo:
+            pid = todo.pop()
+            tree.append(pid)
+            todo.extend(child for child, (parent, _, _) in members.items() if parent == pid)
+        ports = {}
+        for pid in tree:
+            proc = members[pid][2]
+            try:
+                for conn in _process_connections(proc):
+                    if conn.status == psutil.CONN_LISTEN:
+                        ports.setdefault(conn.laddr.port, (proc.name(), pid))
+            except (psutil.Error, OSError):
+                continue
+        if ports:
+            keep.update(tree)
+            labels.extend(f"{name} (pid {pid}, port {port})" for port, (name, pid) in sorted(ports.items()))
+    return keep, labels
+
+
+def _keep_output_open(stream) -> None:
+    """Let a server that logs to this pipe outlive this process.
+
+    Its next log line after the read end closes is a broken pipe, which ends many servers. A `cat` in its own session
+    holds the read end and ends by itself when the last writer does."""
+    cat = shutil.which("cat")
+    if stream is None or not cat:
+        return
+    try:
+        subprocess.Popen([cat], stdin=stream, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except (OSError, ValueError):
+        _log.debug("could not hand over a background server's output", exc_info=True)
+
+
+def _stop_command(process) -> list:
+    """SIGKILL a command that is still being waited for, and return the servers of its own that were kept.
+
+    In a disposable container a server the command started in the background is often what the task asked for, so only
+    the rest of the command is stopped there. Everywhere else the whole process group goes, as it always has."""
+    keep, labels = set(), []
+    if DISPOSABLE_CONTAINER and sys.platform != "win32":
+        try:
+            keep, labels = _background_servers(process)
+        except Exception:  # noqa: BLE001 -- when in doubt the whole command is stopped
+            _log.debug("could not look for background servers", exc_info=True)
+            keep, labels = set(), []
+    if not keep:
+        os.killpg(process.pid, signal.SIGKILL)
+        return []
+    import psutil
+    _keep_output_open(process.stdout)
+    try:
+        os.kill(process.pid, signal.SIGKILL)        # the shell first, so it starts nothing more
+    except ProcessLookupError:
+        pass
+    for _ in range(5):                              # again for anything that forked in between
+        left = 0
+        for pid in psutil.pids():
+            try:
+                if pid in keep or pid == process.pid or os.getpgid(pid) != process.pid:
+                    continue
+                proc = psutil.Process(pid)
+                if proc.ppid() in keep:             # a worker a kept server started meanwhile
+                    keep.add(pid)
+                    continue
+                if proc.status() == psutil.STATUS_ZOMBIE:
+                    continue
+                os.kill(pid, signal.SIGKILL)
+                left += 1
+            except (psutil.Error, OSError):
+                continue
+        if not left:
+            break
+    return labels
+
+
+def _kept_servers_note(labels: list) -> str:
+    return ("\n[Only the command was stopped. Still running in the background: " + "; ".join(labels)
+            + ". Do not start them again; stop one with kill if it is not needed.]") if labels else ""
+
+
 def kill_running_commands() -> int:
-    """SIGKILL the process group of every command still being waited for."""
+    """SIGKILL every command still being waited for (see _stop_command for what a disposable container keeps)."""
     with _RUNNING_COMMANDS_LOCK:
         running = list(_RUNNING_COMMANDS)
     killed = 0
@@ -7515,7 +7664,7 @@ def kill_running_commands() -> int:
             if sys.platform == "win32":
                 process.kill()
             else:
-                os.killpg(process.pid, signal.SIGKILL)
+                _stop_command(process)
             killed += 1
         except (ProcessLookupError, PermissionError, OSError):
             pass
@@ -7739,6 +7888,20 @@ def _exec_process(command, timeout: int = 25, shell: bool = False, extra_env: di
                 if len(chunk) > remaining:
                     truncated = True
 
+        def let_go():
+            # Hand the read end to the reader thread instead of letting Popen's
+            # exit close it: a closed pipe turns the child's next log line into
+            # SIGPIPE/EPIPE, which kills many servers.
+            detached.set()
+            process.stdout = None
+
+        def stop_command():
+            kept = _kill_detached_process(process)
+            reader.join(timeout=2)
+            if kept and reader.is_alive():
+                let_go()
+            return kept
+
         reader = threading.Thread(target=drain, daemon=True)
         reader.start()
         with _RUNNING_COMMANDS_LOCK:
@@ -7746,21 +7909,19 @@ def _exec_process(command, timeout: int = 25, shell: bool = False, extra_env: di
         try:
             returncode = _wait_interruptibly(process, timeout)
         except subprocess.TimeoutExpired:
-            _kill_detached_process(process)
-            reader.join(timeout=2)
+            kept_note = _kept_servers_note(stop_command())
             # The tail is usually where it was stuck ("waiting for input",
             # a retry loop, a hung download) -- the model needs it to pick a
             # different approach rather than rerun the same command.
             tail = bytes(output[-2048:]).decode(errors="replace").strip()
             if tail:
                 return (f"Command timed out after {timeout}s. Last output:\n"
-                        f"{tail}")
-            return f"Command timed out after {timeout}s."
+                        f"{tail}{kept_note}")
+            return f"Command timed out after {timeout}s.{kept_note}"
         except BaseException:
             # Ctrl+C mid-command: see _kill_detached_process for why the child
             # must be killed here too, not just left for Popen's own cleanup.
-            _kill_detached_process(process)
-            reader.join(timeout=2)
+            stop_command()
             raise
         finally:
             with _RUNNING_COMMANDS_LOCK:
@@ -7772,11 +7933,9 @@ def _exec_process(command, timeout: int = 25, shell: bool = False, extra_env: di
         reader.join(timeout=3)
         still_attached = reader.is_alive()
         if still_attached:
-            # Hand the read end to the reader thread instead of letting Popen's
-            # exit close it: a closed pipe turns the child's next log line into
-            # SIGPIPE/EPIPE, which kills many servers.
-            detached.set()
-            process.stdout = None
+            if DISPOSABLE_CONTAINER and sys.platform != "win32":
+                _keep_output_open(stream)       # the reader thread ends with this process
+            let_go()
         captured = bytes(output)
     text = captured.decode(errors="replace").strip()
     if still_attached:
@@ -13975,6 +14134,10 @@ def _clean_stale_docker_sandbox() -> None:
 # would, with every protection that applies to commands.
 _spawn_service = None
 _services_registry = None
+# In a disposable container a service is often part of what the run was asked to deliver, so it stays up after the
+# session. 0 stops it with the session, as services always are everywhere else.
+SERVICES_KEEP_AFTER_EXIT = str(APP_CONFIG.get("services_keep_after_exit", "1")).strip().lower() in (
+    "1", "true", "yes", "on")
 SERVICES_ENABLED = str(APP_CONFIG.get("services", "1")).strip().lower() in ("1", "true", "yes", "on")
 # Host sockets a service on Linux must not reach once unix sockets are allowed for
 # its bridge: container engines, the session and system buses, the user's runtime folder.
@@ -13995,7 +14158,7 @@ def _services():
         except Exception:  # noqa: BLE001 -- clean-up of an earlier crash must never stop this one
             _log.debug("stale service clean-up failed", exc_info=True)
         import atexit
-        atexit.register(_services_registry.stop_all)
+        atexit.register(_services_registry.stop_all, kept=False)
     return _services_registry
 
 
@@ -14037,9 +14200,11 @@ def _write_service_settings(cwd: Path) -> Path:
     return path
 
 
-def _service_popen(argv: list, log_path: Path, extra_env: dict | None = None):
+def _service_popen(argv: list, log_path: Path, extra_env: dict | None = None, cwd: Path | None = None):
     log = open(log_path, "ab")
     kwargs = {"stdout": log, "stderr": subprocess.STDOUT, "stdin": subprocess.DEVNULL}
+    if cwd is not None:
+        kwargs["cwd"] = str(cwd)
     if extra_env:
         kwargs["env"] = {**_non_interactive_env(), **extra_env}
     if sys.platform == "win32":
@@ -14206,9 +14371,33 @@ class _UnixBridge:
             pass
 
 
+def _direct_service_launcher(cwd: Path):
+    """launch(...) for a disposable container: the container is the sandbox, so the service runs in it directly, where
+    execute_shell's commands and whatever checks the work afterwards can reach it."""
+    from agent8088 import services
+
+    def launch(command: str, port: int, log_path: Path):
+        shell = shutil.which("bash") or "/bin/sh"
+        proc = _service_popen([shell, "-c", command.replace("{port}", str(port))], log_path,
+                              {"PORT": str(port)}, cwd)
+
+        def stop():
+            if proc.poll() is None:
+                _kill_process_tree(proc.pid)
+
+        note = "running directly in this container"
+        if SERVICES_KEEP_AFTER_EXIT:
+            note += " and left running after you finish; stop it only if the task does not need it up"
+        return services.Handle(stop=stop, alive=lambda: proc.poll() is None, host_port=port, pid=proc.pid,
+                               note=note, keep=SERVICES_KEEP_AFTER_EXIT)
+    return launch
+
+
 def _service_launcher(backend: str, cwd: Path, name: str):
     """launch(command, port, log_path) -> services.Handle for the active backend."""
     from agent8088 import services
+    if backend == "direct":
+        return _direct_service_launcher(cwd)
 
     def launch(command: str, port: int, log_path: Path):
         global _spawn_service
@@ -14364,6 +14553,10 @@ def _service_launcher(backend: str, cwd: Path, name: str):
 _SERVICE_TOOLS = frozenset(("service_start", "service_status", "service_logs", "service_stop"))
 
 
+def _services_run_directly() -> bool:
+    return DISPOSABLE_CONTAINER and sys.platform != "win32"
+
+
 def _exec_service(name: str, args: dict) -> str:
     """The four service tools. Their commands passed the same checks as execute_shell."""
     if not SERVICES_ENABLED:
@@ -14394,10 +14587,16 @@ def _exec_service(name: str, args: dict) -> str:
         return (f"Stopped {stopped.name}." if stopped else
                 f"Error: no service named {args.get('name')!r} is running. service_status lists them.")
     # service_start
-    backend = _resolve_sandbox_backend()
-    if backend not in ("native", "docker", "wsl"):
-        return _sandbox_required_error()
-    cwd = Path(_shell_workspace_root or ARTIFACTS_ROOT).resolve()
+    if _services_run_directly():
+        backend = "direct"
+        cwd = _shell_cwd()
+        if cwd is None:
+            return _missing_cwd_error()
+    else:
+        backend = _resolve_sandbox_backend()
+        if backend not in ("native", "docker", "wsl"):
+            return _sandbox_required_error()
+        cwd = Path(_shell_workspace_root or ARTIFACTS_ROOT).resolve()
     port = args.get("port")
     try:
         service = registry.start(args.get("name"), str(args.get("command") or ""), owner, backend,
@@ -14412,7 +14611,8 @@ def _exec_service(name: str, args: dict) -> str:
     log = services.tail(service.log_path, 15)
     if listening:
         head = (f"Service {service.name} is running and answering at {service.url} "
-                f"(port {service.port} inside the sandbox; {service.handle.note or backend}).")
+                f"(port {service.port}{'' if backend == 'direct' else ' inside the sandbox'}; "
+                f"{service.handle.note or backend}).")
     elif service.handle.alive():
         head = (f"Service {service.name} started but nothing answered at {service.url} within "
                 f"{int(services.READY_SECONDS)} s. It may still be starting; check service_logs, and that it "
@@ -17193,6 +17393,7 @@ def _run_tool(name: str, args: dict, allow_plan: bool = True, depth: int = 0) ->
 
     if (mode in ("shell", "docker") and not spec.get("host")
             and PERMISSION_MODE != "plan-only"
+            and not (name in _SERVICE_TOOLS and _services_run_directly())
             and _resolve_sandbox_backend() == "unavailable"):
         _audit("tool_call", tool=name, mode=mode, decision="denied",
                detail=command[:200], reason="sandbox_unavailable")
