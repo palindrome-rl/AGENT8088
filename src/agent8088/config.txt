@@ -258,6 +258,12 @@ browser_headless=1
 # to the model with the ask to make the next tool call or answer, at the full cap. A second cut-off at the same step
 # takes the discard-and-retry ladder. 0 throws the reply away from the first cut-off, as before.
 # cutoff_keep_reasoning=1
+# What the model sees of its own earlier replies. Both are off by default, work alone or together, and can be set for
+# one provider with provider.<name>.<key>. reasoning_replay=1 sends the reasoning behind each earlier reply back with
+# it, which costs context. native_tool_history=1 sends earlier tool calls and their results in the provider's own
+# tool-call format instead of as text; it needs native_tools. A provider that refuses either gets plain text.
+# reasoning_replay=0
+# native_tool_history=0
 # initial_completion_cap=16384
 # main_llm_min_tokens=8192
 # thinking_off_max_tokens=8192

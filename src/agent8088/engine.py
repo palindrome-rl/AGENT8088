@@ -896,6 +896,16 @@ LOOP_CHECK_UNIQUE = _config_float("loop_check_unique", 0.6)
 CUTOFF_KEEP_REASONING = str(APP_CONFIG.get("cutoff_keep_reasoning", "1")).strip().lower() in (
     "1", "true", "yes", "on")
 KEPT_REASONING_CHARS = 6000
+# Two settings for what the model sees of its own earlier replies. Both are off by default, both can be set for one
+# provider (provider.<name>.<key>), and neither needs the other.
+# reasoning_replay: the reasoning behind each earlier reply goes back with it, in the field it arrived in. Without it
+# a model that reasons before every tool call starts each round without what it had worked out. Only the model that
+# wrote the reasoning gets it back, and a reply that was cut off or stopped as a loop is never kept.
+REASONING_REPLAY = str(APP_CONFIG.get("reasoning_replay", "0")).strip().lower() in ("1", "true", "yes", "on")
+# native_tool_history: a tool call made through the provider's tool-call API, and its result, go back as tool_calls and
+# tool messages rather than as text. Some chat templates drop the reasoning that came before the last user message,
+# which is what a result sent as text looks like to them.
+NATIVE_TOOL_HISTORY = str(APP_CONFIG.get("native_tool_history", "0")).strip().lower() in ("1", "true", "yes", "on")
 # Tokens a model may spend reasoning on an ordinary turn, where the provider can
 # be told (see _reasoning_budget_extra_body). 0 = leave the provider's default.
 REASONING_BUDGET_TOKENS = max(0, _config_int("reasoning_budget_tokens", 0))
@@ -3629,12 +3639,29 @@ def create_completion(client, messages, tools, max_tokens=2000, system_prompt=No
                                               system_prompt, max_tokens)
         remaining = _check_model_budget()  # token-limit discovery may have used time
         options = {"timeout": min(TIMEOUT_SECONDS, remaining)} if remaining is not None else {}
-        response = _create_completion(
-            client, messages, tools, max_tokens=max_tokens, system_prompt=system_prompt,
-            temperature=temperature, on_token=observe_token if on_token else None,
-            interrupt_check=bounded_interrupt if _active_budget is not None else interrupt_check,
-            model_name=selected_model, provider_name=provider, thinking=thinking, **options,
-        )
+
+        def send():
+            return _create_completion(
+                client, messages, tools, max_tokens=max_tokens, system_prompt=system_prompt,
+                temperature=temperature, on_token=observe_token if on_token else None,
+                interrupt_check=bounded_interrupt if _active_budget is not None else interrupt_check,
+                model_name=selected_model, provider_name=provider, thinking=thinking, **options,
+            )
+
+        try:
+            response = send()
+        except Exception as exc:
+            if not _history_refused(exc, messages, tools, provider, selected_model):
+                raise
+            # Providers differ in what they take back. The plain text history works everywhere.
+            _PLAIN_HISTORY.add((provider, selected_model))
+            try:
+                response = send()
+            except Exception:
+                _PLAIN_HISTORY.discard((provider, selected_model))      # it was something else
+                raise exc
+            _log.warning("%s refused the history with reasoning or tool messages (%s); sending it as plain text",
+                         _model_label(provider, selected_model), str(exc)[:200])
     except Exception as exc:
         if isinstance(exc, AgentInterrupted):
             try:
@@ -3650,6 +3677,10 @@ def create_completion(client, messages, tools, max_tokens=2000, system_prompt=No
     if _active_budget and _active_budget.seconds_left() is not None and _active_budget.seconds_left() <= 0:
         _active_budget.add_usage(response)
     _check_model_budget()  # a late response must not authorize tool execution
+    try:
+        response.served_by = (provider, selected_model)     # a fallback may have answered: see _wire_record
+    except Exception:  # noqa: BLE001
+        pass
     return response
 
 
@@ -3696,6 +3727,177 @@ def _is_unknown_param_error(exc: Exception) -> bool:
         "reasoning_effort" in lowered or "extra_body" in lowered or "reasoning" in lowered
         or "argument" in lowered or "parameter" in lowered or "field" in lowered
     )
+
+
+# What the loop keeps beside a stored message. Neither key is ever sent: _wire_history turns them into the
+# provider's fields, or drops them.
+_WIRE_KEY = "_wire"           # on a reply: the model that wrote it, its reasoning, its tool calls as they arrived
+_CALL_ID_KEY = "_call_id"     # on a tool result: the call it answers
+_THINK_TAGS = "think_tags"    # the reasoning came inside the text, as <think>...</think>
+# (provider, model) pairs that refused the richer history: they get plain text for the rest of this process.
+_PLAIN_HISTORY = set()
+
+
+def _history_setting(key: str, default: bool, provider_name: str) -> bool:
+    provider = PROVIDERS.get(provider_name or ACTIVE_PROVIDER or DEFAULT_PROVIDER) or {}
+    value = provider.get(key)
+    if value is None or str(value).strip() == "":
+        return default
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _replays_reasoning(provider_name: str) -> bool:
+    """Not through LiteLLM: its adapters want signed or provider-specific blocks, not the plain text kept here."""
+    provider = PROVIDERS.get(provider_name or ACTIVE_PROVIDER or DEFAULT_PROVIDER) or {}
+    return (_history_setting("reasoning_replay", REASONING_REPLAY, provider_name)
+            and str(provider.get("api_mode") or "").lower() != "litellm")
+
+
+def _served_by(provider_name: str, model_name: str) -> str:
+    return f"{provider_name or ACTIVE_PROVIDER or DEFAULT_PROVIDER or ''}:{model_name or MODEL_NAME}"
+
+
+def _reply_reasoning(message, response=None) -> tuple:
+    """(text, field) of a finished reply's reasoning, and the field to send it back in."""
+    text = _extract_reasoning(message)
+    if text.strip():
+        field = getattr(response, "reasoning_field", None)
+        return text, field if isinstance(field, str) and field else _reasoning_field(message)
+    content = getattr(message, "content", None)
+    found = _THINK_BLOCK_RE.search(content) if isinstance(content, str) else None
+    if found:
+        inner = re.sub(r"^<[^>]*>|</[^>]*>\s*$", "", found.group(0).strip()).strip()
+        if inner:
+            return inner, _THINK_TAGS
+    return "", ""
+
+
+def _wire_record(message, response, calls: list, provider_name: str, model_name: str) -> dict:
+    """What to keep beside a stored reply so that it can go back the way the model wrote it, or {}.
+
+    Gives each entry of `calls` that came through the tool-call API its id, for _tag_results."""
+    record = {}
+    if _replays_reasoning(provider_name):
+        text, field = _reply_reasoning(message, response)
+        if text:
+            record.update(reasoning=text, field=field)
+    native = getattr(message, "tool_calls", None) or []
+    if native and calls and _history_setting("native_tool_history", NATIVE_TOOL_HISTORY, provider_name):
+        kept = []
+        # Only when every call that will run is one the API delivered, in the same order. A reply that mixes in calls
+        # written as text, or has arguments nobody can read, stays text.
+        for call, sent in zip(calls, native):
+            function = getattr(sent, "function", None)
+            name = _clean_tool_name(getattr(function, "name", ""))
+            try:
+                arguments = _loads_tool_args(getattr(function, "arguments", None) or "{}")
+            except Exception:  # noqa: BLE001
+                break
+            if _resolve_tool_name(name) != call["name"] or not isinstance(arguments, dict):
+                break
+            call_id = str(getattr(sent, "id", None) or "")
+            if not call_id or re.fullmatch(r"call_\d+", call_id):
+                call_id = uuid.uuid4().hex[:9]      # a counter that starts again in every reply is not an id
+            kept.append({"id": call_id, "name": name, "arguments": json.dumps(arguments, ensure_ascii=False)})
+        if len(kept) == len(calls):
+            record.update(calls=kept, text=_strip_reasoning(getattr(message, "content", None) or ""))
+            for call, entry in zip(calls, kept):
+                call["_id"] = entry["id"]
+    if record:
+        record["model"] = _served_by(provider_name, model_name)
+    return record
+
+
+def _tag_results(calls: list, messages: list):
+    """Yield each call, and mark what was added to `messages` while it was handled as its result."""
+    for call in calls:
+        start = len(messages)
+        try:
+            yield call
+        finally:            # also when the loop over the calls is left early
+            if call.get("_id"):
+                for message in messages[start:]:
+                    message.setdefault(_CALL_ID_KEY, call["_id"])
+
+
+def _plain_message(message: dict) -> dict:
+    if _WIRE_KEY not in message and _CALL_ID_KEY not in message:
+        return message
+    return {k: v for k, v in message.items() if k not in (_WIRE_KEY, _CALL_ID_KEY)}
+
+
+def _wire_history(messages: list, provider_name: str = "", model_name: str = "", native: bool = False,
+                  reasoning: bool = False) -> list:
+    """The stored history as the provider should see it.
+
+    Stored replies and results are text. With `native`, a reply whose calls came through the API goes out with
+    tool_calls, and each call gets exactly one tool message: providers refuse a call without an answer, so one whose
+    result was never written says so. With `reasoning`, a reply carries its reasoning again, if the same model wrote it.
+    """
+    served = _served_by(provider_name, model_name)
+    if (provider_name, model_name or MODEL_NAME) in _PLAIN_HISTORY:
+        native = reasoning = False
+    field_override = str((PROVIDERS.get(provider_name) or {}).get("reasoning_replay_field") or "").strip()
+    out, index = [], 0
+    while index < len(messages):
+        message = messages[index]
+        index += 1
+        wire = message.get(_WIRE_KEY) if message.get("role") == "assistant" else None
+        if not isinstance(wire, dict):
+            out.append(_plain_message(message))
+            continue
+        reply = _plain_message(message)
+        calls = (wire.get("calls") or []) if native else []
+        if calls:
+            reply["content"] = wire.get("text") or ""
+            reply["tool_calls"] = [{"id": c["id"], "type": "function",
+                                    "function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]
+        if reasoning and wire.get("reasoning") and wire.get("model") == served:
+            field = field_override or wire.get("field") or "reasoning_content"
+            if field == _THINK_TAGS:
+                reply["content"] = f"<think>\n{wire['reasoning']}\n</think>\n\n{reply.get('content') or ''}"
+            else:
+                reply[field] = wire["reasoning"]
+        out.append(reply)
+        if not calls:
+            continue
+        results, after = {c["id"]: [] for c in calls}, []
+        while index < len(messages) and messages[index].get("role") == "user":
+            item = messages[index]
+            call_id, content = item.get(_CALL_ID_KEY), item.get("content")
+            if call_id in results and isinstance(content, str):
+                results[call_id].append(re.sub(r"\A" + re.escape(_TOOL_RESULT_PREFIX) + r"[^\n]*\):\n", "", content))
+            elif call_id in results:
+                results[call_id].append("The result is in the next message.")     # an image: tool messages are text
+                after.append(_plain_message(item))
+            elif not after and isinstance(content, str) and content.startswith(_HARNESS_PREFIX):
+                # A note from the loop stays with the results. As a user message it would read as a new request, and
+                # templates drop the reasoning that came before one.
+                results[calls[-1]["id"]].append(content)
+            else:
+                after.append(_plain_message(item))
+            index += 1
+        out.extend({"role": "tool", "tool_call_id": c["id"],
+                    "content": "\n\n".join(results[c["id"]]) or "No result was recorded for this call."}
+                   for c in calls)
+        out.extend(after)
+    return out
+
+
+def _history_options(tools, provider_name: str) -> dict:
+    """Which of the two history settings apply to this request. Without tools in the request the calls stay text:
+    some servers refuse tool messages that no tool definition goes with."""
+    return {"native": (_native_tools_enabled(tools, provider_name)
+                       and _history_setting("native_tool_history", NATIVE_TOOL_HISTORY, provider_name)),
+            "reasoning": _replays_reasoning(provider_name)}
+
+
+def _history_refused(exc: Exception, messages: list, tools, provider_name: str, model_name: str) -> bool:
+    """Whether a rejected request may have been refused for the richer history it carried."""
+    return (getattr(exc, "status_code", None) in (400, 422) and not is_context_overflow(exc)
+            and (provider_name, model_name) not in _PLAIN_HISTORY
+            and any(_history_options(tools, provider_name).values())
+            and any(_WIRE_KEY in message for message in messages))
 
 
 def _normalised_messages(system_prompt: str, messages: list) -> list:
@@ -4171,6 +4373,15 @@ def _extract_reasoning(obj) -> str:
     return ""
 
 
+def _reasoning_field(obj) -> str:
+    """The plain-text field a delta's or message's reasoning goes back in: the one it came in when that is a string,
+    else `reasoning`, which the providers that send structured blocks accept as text."""
+    for field in ("reasoning", "reasoning_content"):
+        if isinstance(getattr(obj, field, None), str) and getattr(obj, field):
+            return field
+    return "reasoning"
+
+
 def _length_retry_extra_body(provider_name: str) -> dict:
     """Request fields that disable or lower thinking for ONE retry call.
 
@@ -4239,7 +4450,9 @@ def _create_completion(client, messages, tools, max_tokens=2000, system_prompt=N
                        model_name: str = "", provider_name: str = "", _skip_optional=False,
                        thinking=None, timeout=None, _drop_extra=frozenset()):
     selected_model = model_name or MODEL_NAME
-    full_messages = _normalised_messages(system_prompt or current_system_prompt(), messages)
+    full_messages = _normalised_messages(
+        system_prompt or current_system_prompt(),
+        _wire_history(messages, provider_name, selected_model, **_history_options(tools, provider_name)))
     temperature = _resolve_temperature(provider_name, temperature)
     penalties = {}
     if FREQUENCY_PENALTY:
@@ -4292,6 +4505,7 @@ def _create_completion(client, messages, tools, max_tokens=2000, system_prompt=N
         if on_token is None:
             return response
         collected, collected_reasoning, tool_chunks, finish_reason = [], [], {}, None
+        reasoning_field = ""
         response = _IdleGuard(response, STREAM_IDLE_SECONDS)
         stop, watcher = _start_interrupt_watcher(response, interrupt_check)
         watch = _current_loop_watch()
@@ -4308,6 +4522,7 @@ def _create_completion(client, messages, tools, max_tokens=2000, system_prompt=N
                 finish_reason = getattr(choice, "finish_reason", None) or finish_reason
                 reasoning = _extract_reasoning(delta)
                 if reasoning:
+                    reasoning_field = reasoning_field or _reasoning_field(delta)
                     on_token("reasoning", reasoning)
                     collected_reasoning.append(reasoning)
                 if delta.content:
@@ -4325,8 +4540,10 @@ def _create_completion(client, messages, tools, max_tokens=2000, system_prompt=N
             raise
         finally:
             _finish_interrupt_watcher(stop, watcher)
-        return _build_response("".join(collected), tool_chunks, finish_reason,
-                               "".join(collected_reasoning))
+        response = _build_response("".join(collected), tool_chunks, finish_reason,
+                                   "".join(collected_reasoning))
+        response.reasoning_field = reasoning_field
+        return response
     request_options = dict(
         model=selected_model, messages=full_messages, max_tokens=max_tokens, **penalties,
     )
@@ -4449,6 +4666,7 @@ def _create_completion(client, messages, tools, max_tokens=2000, system_prompt=N
     collected, collected_reasoning, tool_chunks, finish_reason = [], [], {}, None
     stream_usage = None
     stream_first = None
+    reasoning_field = ""
     stream = _IdleGuard(stream, STREAM_IDLE_SECONDS)
     stop, watcher = _start_interrupt_watcher(stream, interrupt_check)
     watch = _current_loop_watch()
@@ -4469,6 +4687,7 @@ def _create_completion(client, messages, tools, max_tokens=2000, system_prompt=N
             finish_reason = getattr(choice, "finish_reason", None) or finish_reason
             rc = _extract_reasoning(delta)
             if rc:
+                reasoning_field = reasoning_field or _reasoning_field(delta)
                 on_token("reasoning", rc)
                 collected_reasoning.append(rc)
             if delta.content:
@@ -4490,6 +4709,7 @@ def _create_completion(client, messages, tools, max_tokens=2000, system_prompt=N
                                "".join(collected_reasoning))
     response.usage = stream_usage
     response.first_token_ms = stream_first
+    response.reasoning_field = reasoning_field
     return response
 
 
@@ -22533,6 +22753,9 @@ def _estimate_context_chars(messages: list[dict], system_prompt: str = "") -> in
                     chars += 3000  # flat per-image/non-text-part allowance
         else:
             chars += len(content or "")
+        wire = m.get(_WIRE_KEY)
+        if isinstance(wire, dict):
+            chars += len(wire.get("reasoning") or "")   # kept only when it is sent back
     return chars
 
 
@@ -22941,9 +23164,15 @@ def _drop_old_tool_output(messages: list[dict], keep: int = 2, head_chars: int =
     summary call itself overflows, or the history is too short to compact):
     old tool output is the bulk of a long run and the part the model needs
     least. Mutates in place, like compact_messages. Returns how many shrank.
+    The reasoning kept with older replies goes too, and those replies become text again: a provider that wants the
+    reasoning behind a tool call wants it only for calls sent as tool_calls.
     """
     shrunk = 0
     for message in messages[:-keep] if keep else messages:
+        wire = message.get(_WIRE_KEY)
+        if isinstance(wire, dict) and wire.get("reasoning"):
+            del message[_WIRE_KEY]
+            shrunk += 1
         content = message.get("content")
         if (message.get("role") != "user" or not isinstance(content, str)
                 or len(content) <= head_chars * 2
@@ -25844,7 +26073,11 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
             forcing, repeat_strikes = False, 0
             continue
         # A normal finish: store the reply, reset the cap, remember its size.
-        messages.append({"role": "assistant", "content": content})
+        reply = {"role": "assistant", "content": content}
+        wrote = getattr(response, "served_by", None)
+        if wire := _wire_record(message, response, calls, *(wrote if isinstance(wrote, tuple) else served)):
+            reply[_WIRE_KEY] = wire
+        messages.append(reply)
         _note_reply_thinking(loop_model or MODEL_NAME, message, response)
         # Without a usage report the size is estimated from the text, reasoning
         # included: counting only the answer would teach the adaptive cap that a
@@ -26293,7 +26526,7 @@ def _run_agent_loop(messages, *, max_turns=DEFAULT_MAX_TURNS, temperature=0.8, s
         round_repeated = False  # a call this round only repeated an earlier one (answered from the earlier result)
         round_productive = False  # any new successful call, or an intentional wait
         turn_tools = [] if trace is not None else None
-        for call in calls:
+        for call in _tag_results(calls, messages):
             name = call["name"]
             args = call.get("arguments", {})
             sig = (name, json.dumps(args, sort_keys=True))
